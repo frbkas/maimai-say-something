@@ -1,0 +1,50 @@
+{
+  "manifest_version": 2,
+  "id": "frbkas.say-something",
+  "name": "麦叠没话找话",
+  "version": "1.4.0",
+  "description": "群里安静久了，它会自己找点话说：蹲 IT之家和少数派，挑一条读完正文，先把原文链接甩出来，再补一句自己的吐槽——像群里那个平时潜水、偶尔冒泡还带点梗的人。",
+  "author": {
+    "name": "frbkas",
+    "url": "https://github.com/frbkas"
+  },
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/frbkas/maimai-say-something",
+    "homepage": "https://github.com/frbkas/maimai-say-something",
+    "documentation": "https://github.com/frbkas/maimai-say-something#readme",
+    "issues": "https://github.com/frbkas/maimai-say-something/issues"
+  },
+  "host_application": {
+    "min_version": "1.4.9",
+    "max_version": "1.9.99"
+  },
+  "sdk": {
+    "min_version": "2.23.0",
+    "max_version": "2.99.99"
+  },
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  },
+  "dependencies": [],
+  "llm_providers": [],
+  "capabilities": [
+    "chat.get_all_streams",
+    "message.get_by_time_in_chat",
+    "maisaka.proactive.trigger",
+    "send.text",
+    "send.custom"
+  ],
+  "plugin_type": "chat",
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "icon.png",
+      "fallback": "newspaper"
+    }
+  },
+  "changelog": "CHANGELOG.md"
+}

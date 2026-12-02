@@ -1,0 +1,29 @@
+# 麦叠没话找话 · 配置示例
+# 复制成 config.toml 再改；也可以不建，插件会用内置默认值，直接在面板里调。
+# 注意：本文件不入库，config.toml 已在 .gitignore 里。
+
+[plugin]
+# 总开关：关掉后既不抓取资讯，也不主动发言。
+enabled = true
+config_version = "1.4.0"
+
+[chat]
+# 允许主动开场的会话；留空表示只抓资讯、不主动说话。面板里多选即可，不用手填。
+allowed_streams = []
+# 主动发言开关；与 [plugin].enabled 同时为真才生效。
+enabled = true
+# 会话安静多少小时之后才允许主动开口（0.02–24）。
+idle_hours = 2.0
+# 与 idle_hours 等价的秒数写法，保留给旧配置，面板不显示。
+idle_seconds = 7200
+# 后台检查间隔（秒），面板不显示。
+check_seconds = 300
+# 免打扰时段，本地时区；start 晚于 end 时按跨零点处理。
+quiet_start = "01:00"
+quiet_end = "08:00"
+# 交给规划器的开口要求，可以按你自己的 bot 性格改写。
+intent = "这个会话已经安静了一阵。结合关系和最近聊过的事，想开口就自然搭一句，没什么想说就等待。资讯只在跟当下有关系或你真想聊时选一条，先读正文，确定要分享就先调用 say_something_share 把链接发出去，然后再用 reply 说一句你自己的吐槽，别重复标题也别再发链接。"
+
+[feeds]
+# 订阅抓取间隔（秒），默认半小时。
+poll_seconds = 1800
