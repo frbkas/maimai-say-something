@@ -1,0 +1,80 @@
+<!-- MaiBot supplies the surrounding iframe document and window.maibot bridge. -->
+<style>
+  [hidden] { display: none !important; }
+  .reader { width: min(100%, 46rem); margin-inline: auto; padding: clamp(.75rem, 3vw, 1.75rem); box-sizing: border-box; }
+  .reader p { margin: .5rem 0; line-height: 1.55; }
+  .reader .controls { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+  .reader button { min-height: 2.5rem; }
+  .reader textarea { display: block; box-sizing: border-box; width: 100%; min-height: 12rem; margin-top: .75rem; resize: vertical; line-height: 1.6; }
+  .reader .schedule { margin-top: .75rem; padding: .75rem 1rem; border-radius: .5rem; background: rgba(127, 127, 127, .12); line-height: 1.6; }
+</style>
+<main lang="zh-CN" class="reader">
+  <section aria-label="麦叠没话找话" class="maibot-card">
+    <p>在「插件 → 麦叠没话找话 → 设置 → 主动发言」多选适用会话、调静默时长和免打扰时段。</p>
+    <p><code>/资讯</code> 查看已获取资讯，<code>/资讯试跑</code> 实际运行一次。</p>
+    <div id="schedule-box" class="schedule" role="status" aria-live="polite">正在读取下一次主动发言时间…</div>
+    <div class="controls">
+      <button type="button" id="refresh-schedule" class="maibot-button">刷新发言时间</button>
+      <button type="button" id="view-report" class="maibot-button">查看全部资讯</button>
+      <button type="button" id="select-report" class="maibot-button" hidden>选中全文</button>
+    </div>
+    <p id="report-status" class="maibot-muted" role="status"></p>
+    <textarea id="report-text" class="maibot-input" aria-label="全部资讯" rows="12" readonly hidden></textarea>
+  </section>
+</main>
+<script>
+  document.body.classList.add("maibot-page");
+  const bridge = window.maibot;
+  const refreshSchedule = document.getElementById("refresh-schedule");
+  const scheduleBox = document.getElementById("schedule-box");
+  const viewReport = document.getElementById("view-report");
+  const selectReport = document.getElementById("select-report");
+  const reportStatus = document.getElementById("report-status");
+  const reportText = document.getElementById("report-text");
+
+  async function loadSchedule() {
+    refreshSchedule.disabled = true;
+    try {
+      const result = await bridge.query("schedule");
+      scheduleBox.textContent = result.text;
+    } catch {
+      scheduleBox.textContent = "读取下一次发言时间失败，请稍后重试。";
+    } finally {
+      refreshSchedule.disabled = false;
+    }
+  }
+
+  viewReport.addEventListener("click", async () => {
+    viewReport.disabled = true;
+    reportStatus.textContent = "正在读取资讯…";
+    try {
+      const result = await bridge.query("report");
+      reportText.value = result.text;
+      reportText.hidden = false;
+      selectReport.hidden = false;
+      viewReport.textContent = "刷新资讯";
+      reportStatus.textContent = "";
+    } catch {
+      reportStatus.textContent = "读取资讯失败，请稍后重试。";
+    } finally {
+      viewReport.disabled = false;
+    }
+  });
+
+  selectReport.addEventListener("click", () => {
+    reportText.focus();
+    reportText.select();
+    reportStatus.textContent = "全文已选中，按 Ctrl+C 或 ⌘C 复制。";
+  });
+
+  refreshSchedule.addEventListener("click", loadSchedule);
+
+  if (!bridge) {
+    reportStatus.textContent = "请从麦麦管理面板打开此页。";
+    scheduleBox.textContent = "请从麦麦管理面板打开此页。";
+    refreshSchedule.disabled = true;
+    viewReport.disabled = true;
+  } else {
+    loadSchedule();
+  }
+</script>

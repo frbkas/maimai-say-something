@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.zip
+# 运行配置与本地数据不进版本库
+config.toml
+config_back/
+data/
+*.log

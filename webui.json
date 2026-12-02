@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "required_capabilities": [
+    "custom_pages"
+  ],
+  "pages": [
+    {
+      "id": "reader",
+      "title": "麦叠没话找话",
+      "icon": "list",
+      "mode": "custom",
+      "entry": "webui/index.html",
+      "queries": {
+        "report": {
+          "api": "reader_news_report"
+        },
+        "schedule": {
+          "api": "reader_schedule"
+        }
+      }
+    }
+  ]
+}
