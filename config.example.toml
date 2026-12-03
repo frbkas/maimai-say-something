@@ -5,7 +5,7 @@
 [plugin]
 # 总开关：关掉后既不抓取资讯，也不主动发言。
 enabled = true
-config_version = "1.4.0"
+config_version = "1.4.1"
 
 [chat]
 # 允许主动开场的会话；留空表示只抓资讯、不主动说话。面板里多选即可，不用手填。
