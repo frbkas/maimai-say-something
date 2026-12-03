@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -33,13 +34,26 @@ DEFAULT_INTENT = (
 
 HIDDEN = {"hidden": True}
 ZONE = ZoneInfo("Asia/Shanghai")
+
+# 连续几次没人接话时等待倍率：2h → 3h → 5h → 8h → 13h → 24h（按 idle_seconds 等比缩放）。
+_ESCALATION: tuple[float, ...] = (1.0, 1.5, 2.5, 4.0, 6.5, 12.0)
+_JITTER = 0.15
+_DAY = 86400.0
+
+
+def _jitter_factor(seed: str) -> float:
+    """同一个会话的同一次尝试总是落在同一个时刻，但整体带 ±15% 抖动。"""
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+    ratio = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
+    return 1.0 - _JITTER + ratio * _JITTER * 2
+
 _BODY_CHARS = 3000
 
 
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.4.3", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.5.0", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -56,15 +70,19 @@ class ChatConfig(PluginConfigBase):
     })
     idle_seconds: int = Field(default=7200, ge=60, json_schema_extra=HIDDEN)
     check_seconds: int = Field(default=300, ge=10, json_schema_extra=HIDDEN)
+    escalate: bool = Field(default=True, json_schema_extra={
+        "label": "越没人理，等得越久", "order": 3,
+        "hint": "开启后连续几次没人接话就会逐级拉长：2h → 3h → 5h → 8h → 13h → 24h（按「静默多久」等比缩放），中间带 ±15% 随机抖动；关掉则每次都固定等「静默多久」。有人说话就回到第一级。",
+    })
     quiet_start: str = Field(default="01:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$", json_schema_extra={
-        "label": "免打扰开始（时:分）", "order": 3, "placeholder": "01:00",
+        "label": "免打扰开始（时:分）", "order": 4, "placeholder": "01:00",
         "hint": "这段时间内不主动发言；开始晚于结束表示跨零点，例如 23:30 到 08:00。",
     })
     quiet_end: str = Field(default="08:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$", json_schema_extra={
-        "label": "免打扰结束（时:分）", "order": 4, "placeholder": "08:00",
+        "label": "免打扰结束（时:分）", "order": 5, "placeholder": "08:00",
     })
     intent: str = Field(default=DEFAULT_INTENT, min_length=1, json_schema_extra={
-        "label": "开口时给它的要求", "order": 5, "rows": 8,
+        "label": "开口时给它的要求", "order": 6, "rows": 8,
         "hint": "交给规划器的要求，可以按自己 bot 的性格改写；改完保存即可。",
     })
 
@@ -522,7 +540,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         if latest <= 0:
             return False
         attempts = 0 if latest > last_trigger else chat["attempts"]
-        required = min(settings.idle_seconds * 2 ** min(attempts, 20), 86400)
+        required = self._required_wait(target, settings, attempts)
         if now - max(latest, last_trigger) < required or target not in self._target_streams():
             return False
 
@@ -544,6 +562,13 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             return 0.0
         return pending + self._pending_lease(settings)
 
+    @staticmethod
+    def _required_wait(target: str, settings: ChatConfig, attempts: int) -> float:
+        """How long the room has to stay quiet before the next try."""
+        step = _ESCALATION[min(max(attempts, 0), len(_ESCALATION) - 1)] if settings.escalate else 1.0
+        wait = float(settings.idle_seconds) * step * _jitter_factor(f"{target}:{attempts}")
+        return min(wait, _DAY)
+
     def next_run_at(self, target: str, now: float) -> float:
         """Earliest moment this session may be opened proactively."""
         settings = self.config.chat
@@ -551,8 +576,8 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         last_trigger = float(chat.get("last_trigger") or 0.0)
         attempts = int(chat.get("attempts") or 0)
         last = max(self._last_inbound.get(target, 0.0), last_trigger)
-        required = min(settings.idle_seconds * 2 ** min(attempts, 20), 86400)
-        moment = max(last + required, last_trigger + min(settings.idle_seconds, 86400),
+        required = self._required_wait(target, settings, attempts)
+        moment = max(last + required, last_trigger + min(settings.idle_seconds, _DAY),
                      self._retry_at.get(target, 0.0), self._pending_until(target, settings), now)
         return self._after_quiet(moment, settings)
 

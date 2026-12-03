@@ -26,7 +26,7 @@ def article(url: str, published: float, source: str = "IT之家", title: str = "
 
 def with_plugin(chat: dict) -> dict:
     """SDK 要求配置里必须带 [plugin].config_version，测试夹具统一补上。"""
-    return {"plugin": {"config_version": "1.4.3"}, "chat": dict(chat)}
+    return {"plugin": {"config_version": "1.5.0"}, "chat": dict(chat)}
 
 
 class StateTestCase(unittest.TestCase):
@@ -146,12 +146,56 @@ class PendingTaskTests(StateTestCase):
         self.assertGreaterEqual(moment, self.now + 14400)
 
 
+class EscalationTests(StateTestCase):
+    """没人接话时逐级拉长，但带抖动、可关闭、有 24 小时上限。"""
+
+    LADDER = (2.0, 3.0, 5.0, 8.0, 13.0, 24.0)
+
+    def settings(self, **chat):
+        base = {"allowed_streams": ["stream-a"], "enabled": True, "idle_seconds": 7200}
+        base.update(chat)
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.5.0", "enabled": True}, "chat": base,
+        })
+        return self.plugin.config.chat
+
+    def test_wait_grows_with_each_miss(self) -> None:
+        settings = self.settings()
+        waits = [self.plugin._required_wait("stream-a", settings, step) / 3600 for step in range(6)]
+        for hours, expected in zip(waits, self.LADDER, strict=True):
+            self.assertAlmostEqual(hours, expected, delta=expected * 0.15 + 0.01)
+
+    def test_jitter_is_stable_and_bounded(self) -> None:
+        settings = self.settings()
+        first = self.plugin._required_wait("stream-a", settings, 0)
+        self.assertEqual(first, self.plugin._required_wait("stream-a", settings, 0))
+        self.assertGreaterEqual(first, 7200 * 0.85)
+        self.assertLessEqual(first, 7200 * 1.15)
+
+    def test_jitter_differs_between_sessions(self) -> None:
+        settings = self.settings()
+        self.assertNotEqual(
+            self.plugin._required_wait("stream-a", settings, 0),
+            self.plugin._required_wait("stream-b", settings, 0),
+        )
+
+    def test_switch_off_keeps_the_base_interval(self) -> None:
+        settings = self.settings(escalate=False)
+        waits = [self.plugin._required_wait("stream-a", settings, step) for step in range(6)]
+        for wait in waits:
+            self.assertAlmostEqual(wait / 3600, 2.0, delta=0.31)
+
+    def test_wait_never_exceeds_a_day(self) -> None:
+        settings = self.settings()
+        self.assertLessEqual(self.plugin._required_wait("stream-a", settings, 40), 86400)
+
+
 class ScheduleTextTests(StateTestCase):
     """面板上那行「下一次主动发言」要读得懂，不能甩一长串会话 ID。"""
 
     def settings(self):
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
-            "plugin": {"config_version": "1.4.3", "enabled": True},
+            "plugin": {"config_version": "1.5.0", "enabled": True},
             "chat": {"allowed_streams": ["stream-a"], "idle_seconds": 7200, "enabled": True},
         })
         return self.plugin.config.chat
@@ -227,7 +271,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.4.3")
+        self.assertEqual(model.plugin.config_version, "1.5.0")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
