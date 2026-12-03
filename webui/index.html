@@ -69,6 +69,18 @@
 
   refreshSchedule.addEventListener("click", loadSchedule);
 
+  // 时间会随着静默/免打扰推移，页面开着就别让它停在旧值上。
+  let scheduleTimer = 0;
+  function startAutoRefresh() {
+    clearInterval(scheduleTimer);
+    scheduleTimer = setInterval(() => {
+      if (!document.hidden) loadSchedule();
+    }, 30000);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) loadSchedule();
+  });
+
   if (!bridge) {
     reportStatus.textContent = "请从麦麦管理面板打开此页。";
     scheduleBox.textContent = "请从麦麦管理面板打开此页。";
@@ -76,5 +88,6 @@
     viewReport.disabled = true;
   } else {
     loadSchedule();
+    startAutoRefresh();
   }
 </script>
