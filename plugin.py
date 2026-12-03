@@ -53,7 +53,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.5.0", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.5.1", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
