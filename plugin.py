@@ -39,7 +39,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.4.0", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.4.1", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -136,6 +136,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         self._recent_reads: dict[tuple[str, str], float] = {}
         self._chat_choices: dict[str, str] = {}
         self._retry_at: dict[str, float] = {}
+        self._command_at: dict[str, float] = {}
 
     def normalize_plugin_config(self, config_data: Mapping[str, Any] | None) -> tuple[dict[str, Any], bool]:
         config = dict(config_data or {})
@@ -220,24 +221,30 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         temporary.replace(self._path)
 
     @staticmethod
-    def _today(now: float) -> str:
-        return datetime.fromtimestamp(now, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    def _shared_at(value: Any) -> float:
+        """新状态存时间戳，旧状态存的是日期字符串，读取时统一成时间戳。"""
+        if isinstance(value, (int, float)):
+            return float(value)
+        try:
+            return datetime.strptime(str(value), "%Y-%m-%d").replace(tzinfo=ZONE).timestamp()
+        except ValueError:
+            return 0.0
 
-    def _shared_today(self, now: float) -> set[str]:
-        """Return the links already pushed to the target chat today."""
-        today = self._today(now)
-        return {url for url, day in self._state["shared"].items() if day == today}
+    def _shared_recent(self, now: float) -> set[str]:
+        """已发链接按抓取窗口保留，跨零点不会解锁，避免同一条新闻隔夜复发。"""
+        cutoff = window_start(now)
+        return {url for url, at in self._state["shared"].items() if self._shared_at(at) >= cutoff}
 
     def _mark_shared(self, url: str, now: float) -> None:
-        today = self._today(now)
-        keep = {key: day for key, day in self._state["shared"].items() if day == today}
-        keep[url] = today
+        cutoff = window_start(now)
+        keep = {key: at for key, at in self._state["shared"].items() if self._shared_at(at) >= cutoff}
+        keep[url] = now
         self._state["shared"] = keep
         self._save()
 
     def _candidates(self, now: float) -> list[dict]:
-        """Return fresh articles that have not been pushed to the chat today."""
-        shared = self._shared_today(now)
+        """Return fresh articles that have not been pushed to the chat yet."""
+        shared = self._shared_recent(now)
         return [row for row in select_candidates(self._state["articles"], now) if row["url"] not in shared]
 
     def _target_streams(self) -> tuple[str, ...]:
@@ -254,6 +261,12 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         if stream in self._target_streams():
             self._last_inbound[stream] = time.time()
 
+    _COMMAND_COOLDOWN = 60.0
+
+    def _command_wait(self, stream_id: str) -> float:
+        """同一个会话两次指令之间至少隔一分钟，防止连刷抓取和外网请求。"""
+        return max(0.0, self._COMMAND_COOLDOWN - (time.time() - self._command_at.get(stream_id, 0.0)))
+
     @Command(
         "say_something_news",
         description="/资讯 查看全部有效资讯，附标题、摘要和原文链接",
@@ -267,6 +280,10 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             return True, None, False
         if not is_local_operator and stream_id not in self._target_streams():
             return await self._command_reply(stream_id, "麦叠没话找话只在设置选中的会话可用。")
+        wait = self._command_wait(stream_id)
+        if wait > 0:
+            return await self._command_reply(stream_id, f"刚发过，{math.ceil(wait)} 秒后再来。")
+        self._command_at[stream_id] = time.time()
         report = self._news_report()
         data = report.encode("utf-8-sig")
         try:
@@ -293,6 +310,10 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
     ) -> tuple[bool, str | None, bool]:
         if not self.config.plugin.enabled or not stream_id:
             return True, None, False
+        wait = self._command_wait(stream_id)
+        if wait > 0:
+            return await self._command_reply(stream_id, f"刚跑过，{math.ceil(wait)} 秒后再来。")
+        self._command_at[stream_id] = time.time()
         targets = self._target_streams()
         target = stream_id
         if is_local_operator and stream_id not in targets and len(targets) == 1:
@@ -323,9 +344,9 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         now = time.time()
         articles = select_candidates(self._state["articles"], now)
         counts = Counter(row["source"] for row in articles)
-        shared = self._shared_today(now)
+        shared = self._shared_recent(now)
         shared_count = sum(1 for row in articles if row["url"] in shared)
-        lines = [f"麦叠没话找话 · 共 {len(articles)} 条 · 今日已发 {shared_count} 条"]
+        lines = [f"麦叠没话找话 · 共 {len(articles)} 条 · 已发 {shared_count} 条"]
         for source in FEEDS:
             status = self._feed_status.get(source)
             state = "上次抓取失败" if status is False else "抓取成功" if status is True else "等待抓取"
@@ -340,7 +361,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             for row in rows:
                 index += 1
                 published = datetime.fromtimestamp(row["published"], zone).strftime("%m-%d %H:%M")
-                mark = " · 已发" if row["url"] in shared else ""
+                mark = "（已发）" if row["url"] in shared else ""
                 lines.extend((f"{index}. {row['title']}{mark}", f"{published} · {row['url']}"))
         return "\n".join(lines)
 
@@ -480,6 +501,8 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
     async def _check_idle_target(self, target: str, now: float, settings: ChatConfig) -> bool:
         if now - self._last_inbound.get(target, 0.0) < settings.idle_seconds:
             return False
+        if now < self._pending_until(target, settings):
+            return False
 
         chat = self._state["chats"].setdefault(target, {"last_trigger": 0.0, "attempts": 0})
         last_trigger = chat["last_trigger"]
@@ -502,9 +525,22 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             return False
 
         await self._enqueue_round(target, now, idle_seconds=int(now - latest))
-        chat.update(last_trigger=now, attempts=attempts + 1)
+        chat.update(last_trigger=now, attempts=attempts + 1, pending_at=now)
         self._save()
         return True
+
+    @staticmethod
+    def _pending_lease(settings: ChatConfig) -> float:
+        """How long a queued task may still be the reason we stay quiet."""
+        return max(3600.0, min(settings.idle_seconds * 2, 21600.0))
+
+    def _pending_until(self, target: str, settings: ChatConfig) -> float:
+        """A task already waiting in the host queue does not need a second one."""
+        chat = self._state["chats"].get(target) or {}
+        pending = float(chat.get("pending_at") or 0.0)
+        if pending <= 0.0 or self._last_inbound.get(target, 0.0) > pending:
+            return 0.0
+        return pending + self._pending_lease(settings)
 
     def next_run_at(self, target: str, now: float) -> float:
         """Earliest moment this session may be opened proactively."""
@@ -515,7 +551,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         last = max(self._last_inbound.get(target, 0.0), last_trigger)
         required = min(settings.idle_seconds * 2 ** min(attempts, 20), 86400)
         moment = max(last + required, last_trigger + min(settings.idle_seconds, 86400),
-                     self._retry_at.get(target, 0.0), now)
+                     self._retry_at.get(target, 0.0), self._pending_until(target, settings), now)
         return self._after_quiet(moment, settings)
 
     @staticmethod
