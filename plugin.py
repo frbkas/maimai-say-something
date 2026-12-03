@@ -44,8 +44,9 @@ _ESCALATION: tuple[float, ...] = (1.0, 1.5, 2.5, 4.0, 6.5, 12.0)
 _JITTER = 0.15
 _DAY = 86400.0
 
-# 状态文件结构版本：2 起 shared 带会话维度、attempts 只统计"真开口过"的轮次。
-_STATE_VERSION = 2
+# 状态文件结构版本：2 起 shared 带会话维度、attempts 只统计"真开口过"的轮次；
+# 3 起升级时作废旧版本留下的熔断暂停（请求前摘旧任务已经取代熔断兜底）。
+_STATE_VERSION = 3
 # 提示词里只放这么多候选，避免一次塞进几百条把上下文撑爆。
 _PROMPT_CANDIDATES = 8
 _PROMPT_PER_SOURCE = 4
@@ -57,11 +58,13 @@ _PENDING_MIN = 90.0
 _PENDING_MAX = 1800.0
 # 静默窗口的下限：低于半小时时，主动轮会比资讯刷新还频繁，一个会话能堆出几万 token。
 _MIN_IDLE_SECONDS = 1800.0
-_DEFAULT_IDLE_SECONDS = 7200
 # 规划器单请求超过这个 token 数就认为上下文失控，暂停主动发言一段时间。
 _OVERSIZE_TOKENS = 400_000
 _OVERSIZE_HOURS = 12.0
 _OVERSIZE_MARKERS = ("oversized prompt", "prompt is too large", "temporarily unavailable")
+# 规划器上下文里只保留最新一条主动任务，旧任务的候选列表留在历史里纯属白烧 token。
+_PROACTIVE_MARKER = "<plugin_proactive_task"
+_PLUGIN_ID_MARKER = 'plugin_id="frbkas.say-something"'
 
 
 def _contains_oversize_marker(value: Any, budget: int = 4000) -> bool:
@@ -82,8 +85,25 @@ def _contains_oversize_marker(value: Any, budget: int = 4000) -> bool:
     return False
 
 
+def _is_own_proactive_item(item: Any) -> bool:
+    """判断一个请求条目是不是本插件注入的主动任务。"""
+    if not isinstance(item, Mapping):
+        return False
+    if item.get("item_type") != "UserMessageItem":
+        return False
+    parts = item.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return False
+    first = parts[0]
+    text = first.get("text") if isinstance(first, Mapping) else None
+    if not isinstance(text, str):
+        return False
+    head = text[:200]
+    return head.startswith(_PROACTIVE_MARKER) and _PLUGIN_ID_MARKER in head
+
+
 def _clamp_idle(chat: Mapping[str, Any]) -> dict[str, Any]:
-    """把低于下限的静默窗口抬回默认值；手改 toml 或旧配置都走这里。"""
+    """把低于下限的静默窗口抬到下限本身；手改 toml 或旧配置都走这里。"""
     updated = dict(chat)
     hours = updated.get("idle_hours")
     seconds = updated.get("idle_seconds")
@@ -94,8 +114,8 @@ def _clamp_idle(chat: Mapping[str, Any]) -> dict[str, Any]:
     )
     if not below:
         return updated
-    updated["idle_hours"] = round(_DEFAULT_IDLE_SECONDS / 3600.0, 4)
-    updated["idle_seconds"] = int(_DEFAULT_IDLE_SECONDS)
+    updated["idle_hours"] = round(_MIN_IDLE_SECONDS / 3600.0, 4)
+    updated["idle_seconds"] = int(_MIN_IDLE_SECONDS)
     return updated
 
 
@@ -111,7 +131,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.6.1", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.6.3", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -248,7 +268,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         if isinstance(chat, Mapping):
             clamped = _clamp_idle(chat)
             if clamped != dict(chat):
-                _LOG.warning("静默窗口低于 30 分钟，已抬回 %s 小时", _DEFAULT_IDLE_SECONDS / 3600.0)
+                _LOG.warning("静默窗口低于 30 分钟，已抬回下限 %s 小时", _MIN_IDLE_SECONDS / 3600.0)
                 config["chat"] = clamped
         normalized, changed = super().normalize_plugin_config(config)
         return normalized, changed or config != config_data
@@ -268,17 +288,22 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         for key in self._state:
             if isinstance(stored.get(key), dict):
                 self._state[key] = stored[key]
-        self._migrate_state()
+        migrated = self._migrate_state()
         self._recent_reads = {
             (key.split("|", 1)[0], key.split("|", 1)[1]): float(at)
             for key, at in self._state["reads"].items()
             if isinstance(key, str) and "|" in key and isinstance(at, (int, float))
         }
+        if migrated:
+            # 迁移结果立刻落盘，免得下次重载又从旧版本号再迁一遍（attempts 会被反复归零）。
+            # 这里不走 _save：那会顺手按 30 分钟 TTL 剪掉 reads，加载阶段不该改缓存内容。
+            self._write_state()
 
-    def _migrate_state(self) -> None:
+    def _migrate_state(self) -> bool:
         """把旧版本状态搬到新结构：shared 加会话维度，attempts 只统计真正开口的轮次。
 
         旧的 attempts 记的是"入队次数"，升级后如果不归零，老用户会一上来就卡在最高阶梯上。
+        返回是否发生了版本迁移，供调用方决定要不要写回磁盘。
         """
         version = int(float(self._state["settings"].get("state_version") or 1))
         migrated: dict[str, dict] = {}
@@ -291,13 +316,31 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             if at > 0:
                 migrated[str(url)] = {"at": at, "streams": streams}
         self._state["shared"] = migrated
-        if version < _STATE_VERSION:
+        if version < 2:
             for chat in self._state["chats"].values():
                 if isinstance(chat, dict):
                     chat["attempts"] = 0
                     chat["pending_at"] = 0.0
                     chat["counted"] = 0.0
-            self._state["settings"]["state_version"] = _STATE_VERSION
+        if version < 3:
+            self._drop_stale_hold()
+        self._state["settings"]["state_version"] = _STATE_VERSION
+        return version < _STATE_VERSION
+
+    def _drop_stale_hold(self) -> None:
+        """作废旧版本留下的熔断暂停。
+
+        1.6.3 起请求入口自己摘旧任务，爆量的病根已经移走，老用户升级后还挂着
+        12/24 小时的暂停就没道理了。只在加载这一刻清一次，之后真超限再熔断照常记录。
+        """
+        settings = self._state["settings"]
+        leftover = self._shared_at(settings.pop("oversize_until", None))
+        settings.pop("oversize_hits", None)
+        if leftover > 0:
+            self._get_logger().info(
+                "升级清理：撤销旧版本遗留的熔断暂停（原定 %s 解除）",
+                datetime.fromtimestamp(leftover, ZONE).strftime("%m-%d %H:%M"),
+            )
 
     async def on_load(self) -> None:
         self._read_state()
@@ -349,6 +392,9 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         self._state["reads"] = {
             f"{stream}|{url}": at for (stream, url), at in self._recent_reads.items()
         }
+        self._write_state()
+
+    def _write_state(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._path.with_suffix(".tmp")
         temporary.write_text(json.dumps(self._state, ensure_ascii=False), encoding="utf-8")
@@ -436,6 +482,31 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         stream = message.get("session_id") or message.get("stream_id")
         if stream in self._target_streams():
             self._last_inbound[stream] = time.time()
+
+    @HookHandler("maisaka.planner.before_request", name="say_something_keep_latest_task",
+                 mode=HookMode.BLOCKING,
+                 description="规划器上下文里只留最新一条主动任务，旧的不再重复占用算力")
+    async def keep_latest_proactive(self, items: Any = None, **kwargs: Any) -> dict[str, Any] | None:
+        """把历史里堆积的旧主动任务摘掉，只保留最新的那一条。
+
+        主动任务每轮都会新进一条，旧的那条候选列表在后续每一轮都会被重复发送，
+        内容既不会变也没人再读。这里只动本插件自己注入的条目，别的消息一律不碰。
+        """
+        if not isinstance(items, list) or not items:
+            return None
+        if not self.config.plugin.enabled or not self.config.chat.enabled:
+            return None
+        positions = [index for index, item in enumerate(items) if _is_own_proactive_item(item)]
+        if len(positions) <= 1:
+            return None
+        stale = set(positions[:-1])
+        kept = [item for index, item in enumerate(items) if index not in stale]
+        self._get_logger().info(
+            "规划器上下文里摘掉 %d 条旧主动任务，只保留最新一条（%d → %d 条）",
+            len(stale), len(items), len(kept),
+        )
+        # Hook 回包要带上 action/modified_kwargs，整份 kwargs 会被替换，缺一个都会丢。
+        return {"action": "continue", "modified_kwargs": {**kwargs, "items": kept}}
 
     @HookHandler("maisaka.planner.after_response", name="say_something_oversize_guard",
                  mode=HookMode.OBSERVE,
