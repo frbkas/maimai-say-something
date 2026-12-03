@@ -290,7 +290,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.6.1")
+        self.assertEqual(model.plugin.config_version, "1.6.3")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -433,16 +433,41 @@ class StateUpgradeTests(StateTestCase):
         self.assertEqual(plugin._state["chats"]["stream-a"]["attempts"], 0)
         self.assertEqual(plugin._state["settings"]["state_version"], plugin_module._STATE_VERSION)
         self.assertIn(("stream-a", "https://sspai.com/post/1"), plugin._recent_reads)
+        # 迁移结果要当场落盘，否则下次重载又从旧版本号迁一遍。
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["settings"]["state_version"], plugin_module._STATE_VERSION)
+
+    def test_stale_hold_is_dropped_on_upgrade(self) -> None:
+        legacy = {
+            "settings": {"state_version": 2, "oversize_until": self.now + 7200, "oversize_hits": 2},
+            "chats": {"stream-a": {"last_trigger": self.now - 600, "attempts": 3}},
+        }
+        self.path.write_text(json.dumps(legacy), encoding="utf-8")
+        plugin = plugin_module.IdleReaderPlugin(state_path=self.path)
+        plugin._read_state()
+        self.assertNotIn("oversize_until", plugin._state["settings"])
+        self.assertNotIn("oversize_hits", plugin._state["settings"])
+        self.assertEqual(plugin._state["chats"]["stream-a"]["attempts"], 3)
+
+    def test_hold_recorded_after_upgrade_survives_reload(self) -> None:
+        state = {
+            "settings": {"state_version": plugin_module._STATE_VERSION, "oversize_until": self.now + 7200},
+            "chats": {},
+        }
+        self.path.write_text(json.dumps(state), encoding="utf-8")
+        plugin = plugin_module.IdleReaderPlugin(state_path=self.path)
+        plugin._read_state()
+        self.assertEqual(plugin._hold_until(), self.now + 7200)
 
 
 class ConfigClampTests(StateTestCase):
-    """静默窗口过短会把规划器上下文撑爆，归一化阶段必须抬回默认值。"""
+    """静默窗口过短会把规划器上下文撑爆，归一化阶段必须抬到下限（30 分钟）。"""
 
-    def test_tiny_idle_is_clamped_when_normalizing(self) -> None:
+    def test_tiny_idle_is_clamped_to_floor_when_normalizing(self) -> None:
         config, changed = self.plugin.normalize_plugin_config(with_plugin({"idle_hours": 0.02}))
         self.assertTrue(changed)
-        self.assertEqual(config["chat"]["idle_hours"], 2.0)
-        self.assertEqual(config["chat"]["idle_seconds"], 7200)
+        self.assertEqual(config["chat"]["idle_hours"], 0.5)
+        self.assertEqual(config["chat"]["idle_seconds"], 1800)
 
     def test_legacy_seconds_are_clamped_too(self) -> None:
         config, _ = self.plugin.normalize_plugin_config(with_plugin({"idle_seconds": 72}))
@@ -494,6 +519,72 @@ class OversizeGuardTests(StateTestCase):
         import asyncio
         asyncio.run(self.plugin.guard_oversize(prompt_tokens=2_000_000))
         self.assertIn("暂停到", self.plugin.next_run_text(time.time()))
+
+
+class PlannerTrimTests(StateTestCase):
+    """旧主动任务留在历史里只会被重复发送，请求前必须摘掉，只留最新一条。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.6.1", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True, "idle_hours": 2.0},
+        })
+
+    @staticmethod
+    def _item(text: str, item_type: str = "UserMessageItem", plugin: str = "frbkas.say-something") -> dict:
+        if item_type == "UserMessageItem":
+            body = f'<plugin_proactive_task id="proactive:{plugin}:1" plugin_id="{plugin}">\n{text}\n</plugin_proactive_task>'
+        else:
+            body = text
+        return {"item_type": item_type, "meta": {"item_id": text}, "parts": [{"text": body}]}
+
+    def test_only_latest_proactive_task_survives(self) -> None:
+        import asyncio
+        items = [
+            self._item("系统提示", "SystemMessageItem"),
+            self._item("第一轮候选"),
+            self._item("用户说了一句普通的话", "UserMessageItem", plugin="other.plugin"),
+            self._item("第二轮候选"),
+            self._item("第三轮候选"),
+        ]
+        result = asyncio.run(self.plugin.keep_latest_proactive(items=items))
+        self.assertIsNotNone(result)
+        self.assertEqual(result["action"], "continue")
+        kept = result["modified_kwargs"]["items"]
+        self.assertEqual(len(kept), 3)
+        self.assertIn("第三轮候选", kept[-1]["parts"][0]["text"])
+        self.assertIn("系统提示", kept[0]["parts"][0]["text"])
+        self.assertIn("用户说了一句普通的话", kept[1]["parts"][0]["text"])
+
+    def test_single_task_is_left_alone(self) -> None:
+        import asyncio
+        items = [self._item("唯一一轮")]
+        self.assertIsNone(asyncio.run(self.plugin.keep_latest_proactive(items=items)))
+
+    def test_foreign_plugin_tasks_are_not_touched(self) -> None:
+        import asyncio
+        items = [
+            self._item("别人的任务一", plugin="other.plugin"),
+            self._item("别人的任务二", plugin="other.plugin"),
+        ]
+        self.assertIsNone(asyncio.run(self.plugin.keep_latest_proactive(items=items)))
+
+    def test_disabled_plugin_leaves_items_alone(self) -> None:
+        import asyncio
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.6.1", "enabled": False},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True, "idle_hours": 2.0},
+        })
+        items = [self._item("一"), self._item("二")]
+        self.assertIsNone(asyncio.run(self.plugin.keep_latest_proactive(items=items)))
+
+    def test_other_kwargs_are_echoed_back(self) -> None:
+        import asyncio
+        items = [self._item("一"), self._item("二")]
+        result = asyncio.run(self.plugin.keep_latest_proactive(items=items, session_id="stream-a"))
+        self.assertEqual(result["modified_kwargs"]["session_id"], "stream-a")
+        self.assertEqual(len(result["modified_kwargs"]["items"]), 1)
 
 
 if __name__ == "__main__":
