@@ -26,7 +26,7 @@ def article(url: str, published: float, source: str = "IT之家", title: str = "
 
 def with_plugin(chat: dict) -> dict:
     """SDK 要求配置里必须带 [plugin].config_version，测试夹具统一补上。"""
-    return {"plugin": {"config_version": "1.4.2"}, "chat": dict(chat)}
+    return {"plugin": {"config_version": "1.4.3"}, "chat": dict(chat)}
 
 
 class StateTestCase(unittest.TestCase):
@@ -151,7 +151,7 @@ class ScheduleTextTests(StateTestCase):
 
     def settings(self):
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
-            "plugin": {"config_version": "1.4.2", "enabled": True},
+            "plugin": {"config_version": "1.4.3", "enabled": True},
             "chat": {"allowed_streams": ["stream-a"], "idle_seconds": 7200, "enabled": True},
         })
         return self.plugin.config.chat
@@ -227,7 +227,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.4.2")
+        self.assertEqual(model.plugin.config_version, "1.4.3")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)

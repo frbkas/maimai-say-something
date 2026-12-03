@@ -39,7 +39,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.4.2", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.4.3", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -593,7 +593,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             moment = self.next_run_at(target, now)
             when = "现在就可以" if moment <= now + 1 else self._moment_text(moment, now)
             parts.append(f"{label} → {when}")
-        return head + "下一次主动发言：" + "；".join(parts)
+        return head + "下一次主动发言：" + "；\n".join(parts)
 
     async def _enqueue_round(self, target: str, now: float, *, idle_seconds: int | None) -> int:
         articles = self._candidates(now)
