@@ -53,7 +53,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.5.1", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.5.2", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -489,11 +489,16 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
 
     async def _idle_loop(self) -> None:
         while True:
-            await asyncio.sleep(self.config.chat.check_seconds)
+            await asyncio.sleep(self._poll_interval())
             try:
                 await self._check_idle(time.time())
             except Exception:
                 self._get_logger().exception("静默任务检查失败")
+
+    def _poll_interval(self) -> float:
+        """检查间隔不超过静默窗口，否则短静默要白等一整个检查周期。"""
+        settings = self.config.chat
+        return max(10.0, min(float(settings.check_seconds), float(settings.idle_seconds)))
 
     async def _check_idle(self, now: float) -> bool:
         if self._trigger_lock.locked():
@@ -552,7 +557,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
     @staticmethod
     def _pending_lease(settings: ChatConfig) -> float:
         """How long a queued task may still be the reason we stay quiet."""
-        return max(3600.0, min(settings.idle_seconds * 2, 21600.0))
+        return max(180.0, min(settings.idle_seconds * 2.0, 21600.0))
 
     def _pending_until(self, target: str, settings: ChatConfig) -> float:
         """A task already waiting in the host queue does not need a second one."""
