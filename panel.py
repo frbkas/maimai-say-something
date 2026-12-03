@@ -7,6 +7,8 @@ from typing import Any
 
 from maibot_sdk import API
 
+_PLATFORM_LABELS = {"qq": "QQ", "internal": "内部", "telegram": "TG", "discord": "DC", "wechat": "微信"}
+
 
 class ReaderPanelMixin:
     """Populate the native multi-select from the bot's existing conversations."""
@@ -30,7 +32,8 @@ class ReaderPanelMixin:
         if not self._chat_choices:
             field["hint"] = "暂未读取到已有会话，请稍后重新打开设置。"
         # 面板打开时把「下一次主动发言」写进开关的说明里，省得再翻日志。
-        fields["enabled"]["hint"] = self.next_run_text(time.time())
+        stamp = time.strftime("%H:%M")
+        fields["enabled"]["hint"] = f"{self.next_run_text(time.time())}（{stamp} 算的，重开设置会刷新）"
         return schema
 
     async def _list_chat_choices(self) -> dict[str, str] | None:
@@ -43,7 +46,7 @@ class ReaderPanelMixin:
             self.ctx.logger.warning("SDK 未返回已有会话列表")
             return None
 
-        labels = {}
+        rows: list[tuple[str, str, str, str]] = []
         for stream in streams:
             if not isinstance(stream, dict):
                 continue
@@ -60,15 +63,19 @@ class ReaderPanelMixin:
                 identity = stream.get("user_id")
             name = str(name or "").strip()
             identity = str(identity or "").strip()
-            platform = str(stream.get("platform") or "").strip()
-            parts = [f"{platform.upper()} {kind}".strip(), name or identity or stream_id]
-            if name and identity and identity != name:
-                parts.append(identity)
-            if account_id := stream.get("account_id"):
-                parts.append(f"账号 {account_id}")
-            if scope := stream.get("scope"):
-                parts.append(str(scope))
-            labels[stream_id] = " · ".join(parts)
+            platform = str(stream.get("platform") or "").strip().lower()
+            display = name or (identity[-6:] if identity else stream_id[-6:])
+            rows.append((stream_id, platform, display, kind))
+
+        platforms = {platform for _, platform, _, _ in rows if platform}
+        labels: dict[str, str] = {}
+        shorts: dict[str, str] = {}
+        for stream_id, platform, display, kind in rows:
+            prefix = f"{_PLATFORM_LABELS.get(platform, platform.upper())} · " if platform and len(platforms) > 1 else ""
+            labels[stream_id] = f"{prefix}{display}（{kind}）"
+            shorts[stream_id] = f"{prefix}{display}（{kind}）"
+        self._chat_platforms = platforms
+        self._chat_short = shorts
         return dict(sorted(labels.items(), key=lambda item: item[1].casefold()))
 
     @API("reader_news_report", description="查看全部已获取资讯")

@@ -39,7 +39,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.4.1", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.4.2", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -135,6 +135,8 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         self._last_inbound: dict[str, float] = {}
         self._recent_reads: dict[tuple[str, str], float] = {}
         self._chat_choices: dict[str, str] = {}
+        self._chat_short: dict[str, str] = {}
+        self._chat_platforms: set[str] = set()
         self._retry_at: dict[str, float] = {}
         self._command_at: dict[str, float] = {}
 
@@ -583,8 +585,11 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         head = f"免打扰中（{settings.quiet_start}-{settings.quiet_end}），" if _quiet(now, settings) else ""
         parts = []
         for target in targets:
-            label = self._chat_choices.get(target, target)
-            label = label if len(label) <= 18 else label[:17] + "…"
+            label = self._chat_short.get(target) or self._chat_choices.get(target, target)
+            if len(target) and label == target:
+                label = f"会话 {target[-6:]}"
+            elif len(label) > 24:
+                label = label[:23] + "…"
             moment = self.next_run_at(target, now)
             when = "现在就可以" if moment <= now + 1 else self._moment_text(moment, now)
             parts.append(f"{label} → {when}")
