@@ -33,7 +33,7 @@ class ReaderPanelMixin:
             field["hint"] = "暂未读取到已有会话，请稍后重新打开设置。"
         # 面板打开时把「下一次主动发言」写进开关的说明里，省得再翻日志。
         stamp = time.strftime("%H:%M")
-        fields["enabled"]["hint"] = f"{self.next_run_text(time.time())}（{stamp} 算的，重开设置会刷新）"
+        fields["enabled"]["hint"] = f"{self.next_run_text(time.time())}\n（{stamp} 算的，重开设置会刷新）"
         return schema
 
     async def _list_chat_choices(self) -> dict[str, str] | None:
