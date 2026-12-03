@@ -9,6 +9,7 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import time
@@ -24,6 +25,8 @@ from .feeds import (
     FEEDS, extract_body, fetch, refresh, remember, resolve_article, select_candidates, window_start,
 )
 from .panel import ReaderPanelMixin
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_INTENT = (
     "这个会话已经安静了一阵。想开口就自然搭一句，用你自己的短句，别复述对方或历史里的原话，"
@@ -52,6 +55,48 @@ _READ_TTL = 1800.0
 # 已经排队但还没被消费的任务，最多挡多久再允许重新排队（必须明显小于最小阶梯）。
 _PENDING_MIN = 90.0
 _PENDING_MAX = 1800.0
+# 静默窗口的下限：低于半小时时，主动轮会比资讯刷新还频繁，一个会话能堆出几万 token。
+_MIN_IDLE_SECONDS = 1800.0
+_DEFAULT_IDLE_SECONDS = 7200
+# 规划器单请求超过这个 token 数就认为上下文失控，暂停主动发言一段时间。
+_OVERSIZE_TOKENS = 400_000
+_OVERSIZE_HOURS = 12.0
+_OVERSIZE_MARKERS = ("oversized prompt", "prompt is too large", "temporarily unavailable")
+
+
+def _contains_oversize_marker(value: Any, budget: int = 4000) -> bool:
+    """在上游返回里找超限/不可用的痕迹，只扫前几千字符，别把整份输出翻一遍。"""
+    stack = [value]
+    seen = 0
+    while stack and seen < budget:
+        item = stack.pop()
+        if isinstance(item, str):
+            seen += len(item)
+            low = item.lower()
+            if any(marker in low for marker in _OVERSIZE_MARKERS):
+                return True
+        elif isinstance(item, Mapping):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+    return False
+
+
+def _clamp_idle(chat: Mapping[str, Any]) -> dict[str, Any]:
+    """把低于下限的静默窗口抬回默认值；手改 toml 或旧配置都走这里。"""
+    updated = dict(chat)
+    hours = updated.get("idle_hours")
+    seconds = updated.get("idle_seconds")
+    below = (
+        isinstance(seconds, (int, float)) and float(seconds) < _MIN_IDLE_SECONDS
+    ) or (
+        isinstance(hours, (int, float)) and float(hours) * 3600.0 < _MIN_IDLE_SECONDS
+    )
+    if not below:
+        return updated
+    updated["idle_hours"] = round(_DEFAULT_IDLE_SECONDS / 3600.0, 4)
+    updated["idle_seconds"] = int(_DEFAULT_IDLE_SECONDS)
+    return updated
 
 
 def _jitter_factor(seed: str) -> float:
@@ -66,7 +111,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.6.0", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.6.1", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -77,9 +122,9 @@ class ChatConfig(PluginConfigBase):
         "hint": "留空表示只抓资讯、不主动说话。",
     })
     enabled: bool = Field(default=False, json_schema_extra={"label": "开启主动发言", "order": 1})
-    idle_hours: float = Field(default=2.0, ge=0.02, le=24, json_schema_extra={
+    idle_hours: float = Field(default=2.0, ge=0.5, le=24, json_schema_extra={
         "label": "静默多久后发言（小时）", "order": 2,
-        "hint": "会话安静这么久之后才允许主动开口，默认 2 小时，最短 0.02（约 1 分钟）。",
+        "hint": "会话安静这么久之后才允许主动开口，默认 2 小时，最短 0.5（30 分钟）。",
     })
     idle_seconds: int = Field(default=7200, ge=60, json_schema_extra=HIDDEN)
     check_seconds: int = Field(default=300, ge=10, json_schema_extra=HIDDEN)
@@ -102,18 +147,29 @@ class ChatConfig(PluginConfigBase):
     @model_validator(mode="before")
     @classmethod
     def _sync_idle(cls, data: Any) -> Any:
-        """让小时数与秒数两处写法始终一致，老配置只有 idle_seconds 时自动换算。"""
+        """让小时数与秒数两处写法始终一致，老配置只有 idle_seconds 时自动换算。
+
+        静默窗口小于 30 分钟时会把主动轮压得比资讯刷新还快，这里直接抬到下限，
+        免得手改 toml 的实例把规划器上下文越堆越大。
+        """
         if not isinstance(data, Mapping):
             return data
         values = dict(data)
         hours = values.get("idle_hours")
-        if hours is None:
-            seconds = values.get("idle_seconds")
-            if isinstance(seconds, (int, float)) and seconds > 0:
-                values["idle_hours"] = round(max(60.0, float(seconds)) / 3600.0, 4)
-        else:
+        seconds = values.get("idle_seconds")
+        if hours is not None:
             with suppress(TypeError, ValueError):
-                values["idle_seconds"] = max(60, int(round(float(hours) * 3600)))
+                seconds = int(round(float(hours) * 3600))
+        elif isinstance(seconds, (int, float)) and float(seconds) > 0:
+            hours = round(float(seconds) / 3600.0, 4)
+        if isinstance(seconds, (int, float)) and float(seconds) < _MIN_IDLE_SECONDS:
+            seconds = int(_MIN_IDLE_SECONDS)
+            hours = round(_MIN_IDLE_SECONDS / 3600.0, 4)
+        if hours is not None:
+            with suppress(TypeError, ValueError):
+                values["idle_hours"] = float(hours)
+        if isinstance(seconds, (int, float)):
+            values["idle_seconds"] = int(seconds)
         return values
 
 
@@ -188,6 +244,12 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             if updated_chat.get("intent") == DEFAULT_INTENT.replace("这个会话", "这段私聊", 1):
                 updated_chat["intent"] = DEFAULT_INTENT
             config["chat"] = updated_chat
+        chat = config.get("chat")
+        if isinstance(chat, Mapping):
+            clamped = _clamp_idle(chat)
+            if clamped != dict(chat):
+                _LOG.warning("静默窗口低于 30 分钟，已抬回 %s 小时", _DEFAULT_IDLE_SECONDS / 3600.0)
+                config["chat"] = clamped
         normalized, changed = super().normalize_plugin_config(config)
         return normalized, changed or config != config_data
 
@@ -374,6 +436,24 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         stream = message.get("session_id") or message.get("stream_id")
         if stream in self._target_streams():
             self._last_inbound[stream] = time.time()
+
+    @HookHandler("maisaka.planner.after_response", name="say_something_oversize_guard",
+                 mode=HookMode.OBSERVE,
+                 description="规划器上下文被撑爆时暂停主动发言，免得越滚越大")
+    async def guard_oversize(self, prompt_tokens: int = 0, session_id: str = "",
+                             output_items: list[Any] | None = None, **kwargs: Any) -> None:
+        if not self.config.plugin.enabled or not self.config.chat.enabled:
+            return
+        tokens = int(prompt_tokens or 0)
+        if tokens < _OVERSIZE_TOKENS and not _contains_oversize_marker(output_items):
+            return
+        until = self._hold_for(_OVERSIZE_HOURS)
+        self._save()
+        self._get_logger().error(
+            "规划器上下文超限（prompt_tokens=%d，会话=%s），主动发言暂停到 %s",
+            tokens, session_id or "未知",
+            datetime.fromtimestamp(until, ZONE).strftime("%m-%d %H:%M"),
+        )
 
     _COMMAND_COOLDOWN = 60.0
 
@@ -595,10 +675,15 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             except Exception:
                 self._get_logger().exception("静默任务检查失败")
 
+    @staticmethod
+    def _idle_window(settings: ChatConfig) -> float:
+        """运行期兜底：哪怕配置被手改成几十秒，也按 30 分钟算。"""
+        return max(float(settings.idle_seconds), _MIN_IDLE_SECONDS)
+
     def _poll_interval(self) -> float:
         """检查间隔不超过静默窗口，否则短静默要白等一整个检查周期。"""
         settings = self.config.chat
-        return max(10.0, min(float(settings.check_seconds), float(settings.idle_seconds)))
+        return max(10.0, min(float(settings.check_seconds), self._idle_window(settings)))
 
     async def _check_idle(self, now: float) -> bool:
         if self._trigger_lock.locked():
@@ -609,6 +694,8 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
     async def _check_idle_locked(self, now: float) -> bool:
         settings = self.config.chat
         if not self.config.plugin.enabled or not settings.enabled or _quiet(now, settings):
+            return False
+        if now < self._hold_until():
             return False
         triggered = False
         for target in self._target_streams():
@@ -670,10 +757,12 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         latest_human = max(await self._latest_at(target, include_bot=False),
                            self._last_inbound.get(target, 0.0))
         attempts = self._settle_attempts(chat, latest_human, latest_any, now, settings)
+        if now < self._hold_until():
+            return False
         latest = max(latest_any, latest_human)
         if latest <= 0:
             return False
-        if now - latest < settings.idle_seconds:
+        if now - latest < self._idle_window(settings):
             return False
         if now < self._pending_until(target, settings):
             return False
@@ -689,9 +778,10 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         return True
 
     @staticmethod
-    def _pending_lease(settings: ChatConfig) -> float:
+    def _pending_lease(settings: ChatConfig, window: float | None = None) -> float:
         """排队中的任务最多挡这么久，必须明显短于最小的一级阶梯，别把等待吞掉。"""
-        return max(_PENDING_MIN, min(settings.idle_seconds * 0.5, _PENDING_MAX))
+        idle = window if window is not None else max(float(settings.idle_seconds), _MIN_IDLE_SECONDS)
+        return max(_PENDING_MIN, min(idle * 0.5, _PENDING_MAX))
 
     def _pending_until(self, target: str, settings: ChatConfig) -> float:
         """已经排队的任务还没被消费时，先别再排一个。"""
@@ -701,11 +791,22 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             return 0.0
         return pending + self._pending_lease(settings)
 
-    @staticmethod
-    def _required_wait(target: str, settings: ChatConfig, attempts: int) -> float:
+    def _hold_until(self) -> float:
+        """上下文超限后的熔断时刻；期间不再排队任何主动任务。"""
+        return self._shared_at(self._state["settings"].get("oversize_until"))
+
+    def _hold_for(self, hours: float) -> float:
+        """指数退避：同一次故障反复出现时，熔断时长翻倍，最多 24 小时。"""
+        settings = self._state["settings"]
+        hits = int(settings.get("oversize_hits") or 0) + 1
+        settings["oversize_hits"] = hits
+        settings["oversize_until"] = time.time() + min(24.0, hours * (2 ** (hits - 1))) * 3600.0
+        return float(settings["oversize_until"])
+
+    def _required_wait(self, target: str, settings: ChatConfig, attempts: int) -> float:
         """How long the room has to stay quiet before the next try."""
         step = _ESCALATION[min(max(attempts, 0), len(_ESCALATION) - 1)] if settings.escalate else 1.0
-        wait = float(settings.idle_seconds) * step * _jitter_factor(f"{target}:{attempts}")
+        wait = self._idle_window(settings) * step * _jitter_factor(f"{target}:{attempts}")
         return min(wait, _DAY)
 
     def next_run_at(self, target: str, now: float) -> float:
@@ -716,8 +817,9 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         attempts = int(chat.get("attempts") or 0)
         last = max(self._last_inbound.get(target, 0.0), last_trigger)
         required = self._required_wait(target, settings, attempts)
-        moment = max(last + required, last_trigger + min(settings.idle_seconds, _DAY),
-                     self._retry_at.get(target, 0.0), self._pending_until(target, settings), now)
+        moment = max(last + required, last_trigger + min(self._idle_window(settings), _DAY),
+                     self._retry_at.get(target, 0.0), self._pending_until(target, settings),
+                     self._hold_until(), now)
         return self._after_quiet(moment, settings)
 
     @staticmethod
@@ -758,6 +860,9 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             when = "现在就可以" if moment <= now + 1 else self._moment_text(moment, now)
             parts.append(f"{label} → {when}")
         text = head + "下一次主动发言：" + "；\n".join(parts)
+        hold = self._hold_until()
+        if hold > now:
+            text += f"\n规划器上下文超限，暂停到 {self._moment_text(hold, now)}"
         stats = self._state["stats"]
         if any(int(stats.get(key) or 0) for key in ("enqueued", "spoken", "silent", "shared")):
             text += (f"\n最近：排队 {int(stats.get('enqueued') or 0)} 次 · 开口 {int(stats.get('spoken') or 0)} 次"

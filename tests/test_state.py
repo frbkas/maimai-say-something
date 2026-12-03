@@ -26,7 +26,7 @@ def article(url: str, published: float, source: str = "IT之家", title: str = "
 
 def with_plugin(chat: dict) -> dict:
     """SDK 要求配置里必须带 [plugin].config_version，测试夹具统一补上。"""
-    return {"plugin": {"config_version": "1.6.0"}, "chat": dict(chat)}
+    return {"plugin": {"config_version": "1.6.1"}, "chat": dict(chat)}
 
 
 class StateTestCase(unittest.TestCase):
@@ -127,18 +127,23 @@ class PendingTaskTests(StateTestCase):
         until = self.plugin._pending_until("stream-a", self.settings())
         self.assertEqual(until, self.now + 1800)
 
-    def test_lease_shrinks_for_short_idle(self) -> None:
+    def test_lease_shrinks_for_short_window(self) -> None:
         self.assertEqual(plugin_module.IdleReaderPlugin._pending_lease(
-            plugin_module.ChatConfig(idle_seconds=600)), 300.0)
+            plugin_module.ChatConfig(idle_seconds=7200), 600.0), 300.0)
 
     def test_lease_has_a_short_floor(self) -> None:
         self.assertEqual(plugin_module.IdleReaderPlugin._pending_lease(
-            plugin_module.ChatConfig(idle_seconds=72)), 90.0)
+            plugin_module.ChatConfig(idle_seconds=7200), 72.0), 90.0)
 
-    def test_poll_interval_follows_short_idle(self) -> None:
+    def test_short_idle_is_lifted_to_the_floor(self) -> None:
+        settings = plugin_module.ChatConfig(idle_seconds=72)
+        self.assertEqual(settings.idle_seconds, 1800)
+        self.assertEqual(settings.idle_hours, 0.5)
+
+    def test_poll_interval_uses_the_floor_for_short_idle(self) -> None:
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate(
             with_plugin({"allowed_streams": ["stream-a"], "idle_seconds": 72}))
-        self.assertEqual(self.plugin._poll_interval(), 72.0)
+        self.assertEqual(self.plugin._poll_interval(), 300.0)
 
     def test_poll_interval_never_exceeds_configured_check(self) -> None:
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate(
@@ -169,7 +174,7 @@ class EscalationTests(StateTestCase):
         base = {"allowed_streams": ["stream-a"], "enabled": True, "idle_seconds": 7200}
         base.update(chat)
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
-            "plugin": {"config_version": "1.6.0", "enabled": True}, "chat": base,
+            "plugin": {"config_version": "1.6.1", "enabled": True}, "chat": base,
         })
         return self.plugin.config.chat
 
@@ -209,7 +214,7 @@ class ScheduleTextTests(StateTestCase):
 
     def settings(self):
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
-            "plugin": {"config_version": "1.6.0", "enabled": True},
+            "plugin": {"config_version": "1.6.1", "enabled": True},
             "chat": {"allowed_streams": ["stream-a"], "idle_seconds": 7200, "enabled": True},
         })
         return self.plugin.config.chat
@@ -285,7 +290,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.6.0")
+        self.assertEqual(model.plugin.config_version, "1.6.1")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -428,6 +433,67 @@ class StateUpgradeTests(StateTestCase):
         self.assertEqual(plugin._state["chats"]["stream-a"]["attempts"], 0)
         self.assertEqual(plugin._state["settings"]["state_version"], plugin_module._STATE_VERSION)
         self.assertIn(("stream-a", "https://sspai.com/post/1"), plugin._recent_reads)
+
+
+class ConfigClampTests(StateTestCase):
+    """静默窗口过短会把规划器上下文撑爆，归一化阶段必须抬回默认值。"""
+
+    def test_tiny_idle_is_clamped_when_normalizing(self) -> None:
+        config, changed = self.plugin.normalize_plugin_config(with_plugin({"idle_hours": 0.02}))
+        self.assertTrue(changed)
+        self.assertEqual(config["chat"]["idle_hours"], 2.0)
+        self.assertEqual(config["chat"]["idle_seconds"], 7200)
+
+    def test_legacy_seconds_are_clamped_too(self) -> None:
+        config, _ = self.plugin.normalize_plugin_config(with_plugin({"idle_seconds": 72}))
+        self.assertGreaterEqual(config["chat"]["idle_seconds"], 1800)
+
+    def test_longer_idle_survives(self) -> None:
+        config, _ = self.plugin.normalize_plugin_config(with_plugin({"idle_hours": 6.0}))
+        self.assertEqual(config["chat"]["idle_hours"], 6.0)
+        self.assertEqual(config["chat"]["idle_seconds"], 21600)
+
+
+class OversizeGuardTests(StateTestCase):
+    """规划器上下文被撑爆时先熔断，别让它继续往下滚。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.6.1", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True, "idle_hours": 2.0},
+        })
+
+    def test_large_prompt_tokens_open_the_breaker(self) -> None:
+        import asyncio
+        asyncio.run(self.plugin.guard_oversize(prompt_tokens=2_000_000, session_id="stream-a"))
+        self.assertGreater(self.plugin._hold_until(), time.time())
+
+    def test_breaker_backs_off_exponentially(self) -> None:
+        import asyncio
+        asyncio.run(self.plugin.guard_oversize(prompt_tokens=2_000_000))
+        first = self.plugin._hold_until() - time.time()
+        asyncio.run(self.plugin.guard_oversize(prompt_tokens=2_000_000))
+        second = self.plugin._hold_until() - time.time()
+        self.assertGreater(second, first)
+        self.assertLessEqual(second, 24 * 3600 + 5)
+
+    def test_normal_prompt_is_ignored(self) -> None:
+        import asyncio
+        asyncio.run(self.plugin.guard_oversize(prompt_tokens=30_000))
+        self.assertEqual(self.plugin._hold_until(), 0.0)
+
+    def test_marker_in_output_also_trips_it(self) -> None:
+        import asyncio
+        asyncio.run(self.plugin.guard_oversize(
+            prompt_tokens=1000,
+            output_items=[{"content": "AI provider temporarily unavailable: oversized prompt"}]))
+        self.assertGreater(self.plugin._hold_until(), time.time())
+
+    def test_panel_mentions_the_breaker(self) -> None:
+        import asyncio
+        asyncio.run(self.plugin.guard_oversize(prompt_tokens=2_000_000))
+        self.assertIn("暂停到", self.plugin.next_run_text(time.time()))
 
 
 if __name__ == "__main__":
