@@ -26,7 +26,7 @@ def article(url: str, published: float, source: str = "IT之家", title: str = "
 
 def with_plugin(chat: dict) -> dict:
     """SDK 要求配置里必须带 [plugin].config_version，测试夹具统一补上。"""
-    return {"plugin": {"config_version": "1.5.2"}, "chat": dict(chat)}
+    return {"plugin": {"config_version": "1.6.0"}, "chat": dict(chat)}
 
 
 class StateTestCase(unittest.TestCase):
@@ -42,7 +42,7 @@ class StateTestCase(unittest.TestCase):
 
 class SharedTests(StateTestCase):
     def test_empty_state_has_all_buckets(self) -> None:
-        self.assertEqual(set(self.plugin._state), {"articles", "chats", "settings", "shared"})
+        self.assertEqual(set(self.plugin._state), {"articles", "chats", "settings", "shared", "reads", "stats"})
 
     def test_mark_and_read_shared(self) -> None:
         self.plugin._mark_shared("https://www.ithome.com/1/035/338.htm", self.now)
@@ -125,15 +125,15 @@ class PendingTaskTests(StateTestCase):
     def test_fresh_task_blocks_the_next_enqueue(self) -> None:
         self.plugin._state["chats"]["stream-a"] = {"pending_at": self.now}
         until = self.plugin._pending_until("stream-a", self.settings())
-        self.assertEqual(until, self.now + 14400)
+        self.assertEqual(until, self.now + 1800)
 
     def test_lease_shrinks_for_short_idle(self) -> None:
         self.assertEqual(plugin_module.IdleReaderPlugin._pending_lease(
-            plugin_module.ChatConfig(idle_seconds=600)), 1200.0)
+            plugin_module.ChatConfig(idle_seconds=600)), 300.0)
 
-    def test_lease_has_a_three_minute_floor(self) -> None:
+    def test_lease_has_a_short_floor(self) -> None:
         self.assertEqual(plugin_module.IdleReaderPlugin._pending_lease(
-            plugin_module.ChatConfig(idle_seconds=72)), 180.0)
+            plugin_module.ChatConfig(idle_seconds=72)), 90.0)
 
     def test_poll_interval_follows_short_idle(self) -> None:
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate(
@@ -157,7 +157,7 @@ class PendingTaskTests(StateTestCase):
             "last_trigger": self.now - 7200, "attempts": 1, "pending_at": self.now,
         }
         moment = self.plugin.next_run_at("stream-a", self.now)
-        self.assertGreaterEqual(moment, self.now + 14400)
+        self.assertGreaterEqual(moment, self.now + 1800)
 
 
 class EscalationTests(StateTestCase):
@@ -169,7 +169,7 @@ class EscalationTests(StateTestCase):
         base = {"allowed_streams": ["stream-a"], "enabled": True, "idle_seconds": 7200}
         base.update(chat)
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
-            "plugin": {"config_version": "1.5.2", "enabled": True}, "chat": base,
+            "plugin": {"config_version": "1.6.0", "enabled": True}, "chat": base,
         })
         return self.plugin.config.chat
 
@@ -209,7 +209,7 @@ class ScheduleTextTests(StateTestCase):
 
     def settings(self):
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
-            "plugin": {"config_version": "1.5.2", "enabled": True},
+            "plugin": {"config_version": "1.6.0", "enabled": True},
             "chat": {"allowed_streams": ["stream-a"], "idle_seconds": 7200, "enabled": True},
         })
         return self.plugin.config.chat
@@ -285,7 +285,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.5.2")
+        self.assertEqual(model.plugin.config_version, "1.6.0")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -309,6 +309,125 @@ class ConfigModelTests(unittest.TestCase):
         self.assertTrue(plugin_module._quiet(at(2026, 12, 2, 23), chat))
         self.assertTrue(plugin_module._quiet(at(2026, 12, 2, 5), chat))
         self.assertFalse(plugin_module._quiet(at(2026, 12, 2, 12), chat))
+
+
+class SharedScopeTests(StateTestCase):
+    """已发链接按会话记账：A 群发过的，不该挡住 B 群。"""
+
+    def test_share_only_blocks_the_same_chat(self) -> None:
+        url = "https://www.ithome.com/1/035/338.htm"
+        self.plugin._mark_shared(url, self.now, "stream-a")
+        self.assertIn(url, self.plugin._shared_recent(self.now, "stream-a"))
+        self.assertNotIn(url, self.plugin._shared_recent(self.now, "stream-b"))
+
+    def test_legacy_global_entry_still_blocks_every_chat(self) -> None:
+        url = "https://sspai.com/post/1"
+        self.plugin._state["shared"][url] = self.now
+        self.assertIn(url, self.plugin._shared_recent(self.now, "stream-a"))
+        self.assertIn(url, self.plugin._shared_recent(self.now, "stream-b"))
+
+    def test_report_counts_only_this_chat(self) -> None:
+        rows = [article("https://www.ithome.com/1/035/338.htm", at(2026, 12, 2, 9))]
+        self.plugin._state["articles"] = {row["url"]: row for row in rows}
+        self.plugin._mark_shared(rows[0]["url"], self.now, "stream-a")
+        self.assertIn("已发 1 条", self.plugin._news_report("stream-a"))
+        self.assertIn("已发 0 条", self.plugin._news_report("stream-b"))
+
+
+class SettleAttemptsTests(StateTestCase):
+    """只有真开口、而且没人接话才升一级；计划器沉默不算失败。"""
+
+    def settle(self, **chat) -> int:
+        state = {"last_trigger": self.now - 600, "attempts": 0, "pending_at": self.now - 600}
+        state.update(chat)
+        self.plugin._state["chats"]["stream-a"] = state
+        settings = plugin_module.ChatConfig(idle_seconds=7200)
+        return self.plugin._settle_attempts(state, self.latest_human, self.latest_any, self.now, settings)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.latest_human = self.now - 3600
+        self.latest_any = self.now - 3600
+
+    def test_silent_round_keeps_the_ladder(self) -> None:
+        self.assertEqual(self.settle(), 0)
+
+    def test_spoken_round_without_reply_escalates_once(self) -> None:
+        self.latest_any = self.now - 300  # 排队之后它发了消息
+        self.assertEqual(self.settle(), 1)
+        self.assertEqual(self.plugin._state["stats"]["spoken"], 1)
+
+    def test_same_round_is_only_counted_once(self) -> None:
+        self.latest_any = self.now - 300
+        self.settle()
+        chat = self.plugin._state["chats"]["stream-a"]
+        self.assertEqual(self.plugin._settle_attempts(chat, self.latest_human, self.latest_any), 1)
+
+    def test_human_reply_resets_the_ladder(self) -> None:
+        self.settle(attempts=4)
+        self.latest_human = self.now - 60
+        self.latest_any = self.now - 60
+        self.assertEqual(self.settle(attempts=4), 0)
+
+    def test_silent_round_is_recorded(self) -> None:
+        self.latest_any = self.now - 3600  # 排队之后一条消息都没有
+        self.settle(last_trigger=self.now - 1800, pending_at=self.now - 1800)
+        self.assertEqual(self.plugin._state["stats"]["silent"], 1)
+        self.assertEqual(self.plugin._state["chats"]["stream-a"]["pending_at"], 0.0)
+
+
+class PromptCandidateTests(StateTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        rows = []
+        for index in range(12):
+            rows.append(article(f"https://www.ithome.com/1/035/{index:03d}.htm", self.now - index * 60))
+        for index in range(6):
+            rows.append(article(f"https://sspai.com/post/{index}", self.now - index * 60,
+                                source="少数派", title="派"))
+        for row in rows:
+            row["summary"] = "摘" * 200
+        self.plugin._state["articles"] = {row["url"]: row for row in rows}
+
+    def test_candidates_are_capped(self) -> None:
+        picked = self.plugin._prompt_candidates(self.now, "stream-a")
+        self.assertLessEqual(len(picked), plugin_module._PROMPT_CANDIDATES)
+
+    def test_every_source_gets_a_slot(self) -> None:
+        picked = self.plugin._prompt_candidates(self.now, "stream-a")
+        self.assertIn("少数派", {row["source"] for row in picked})
+
+    def test_summary_is_truncated(self) -> None:
+        picked = self.plugin._prompt_candidates(self.now, "stream-a")
+        self.assertTrue(all(len(row["summary"]) <= plugin_module._PROMPT_SUMMARY_CHARS for row in picked))
+
+    def test_shared_article_is_left_out(self) -> None:
+        first = self.plugin._prompt_candidates(self.now, "stream-a")[0]
+        self.plugin._mark_shared(first["url"], self.now, "stream-a")
+        again = {row["url"] for row in self.plugin._prompt_candidates(self.now, "stream-a")}
+        self.assertNotIn(first["url"], again)
+
+
+class StateUpgradeTests(StateTestCase):
+    """旧版本升级：shared 变成带会话维度的结构，attempts 归零，别一升级就卡在最高阶梯。"""
+
+    def test_legacy_state_is_migrated(self) -> None:
+        legacy = {
+            "articles": {},
+            "chats": {"stream-a": {"last_trigger": self.now - 600, "attempts": 5, "pending_at": self.now}},
+            "settings": {"stream_id": "stream-a"},
+            "shared": {"https://www.ithome.com/1/035/338.htm": self.now},
+            "reads": {"stream-a|https://sspai.com/post/1": self.now},
+        }
+        self.path.write_text(json.dumps(legacy), encoding="utf-8")
+        plugin = plugin_module.IdleReaderPlugin(state_path=self.path)
+        plugin._read_state()
+        entry = plugin._state["shared"]["https://www.ithome.com/1/035/338.htm"]
+        self.assertEqual(entry["at"], self.now)
+        self.assertEqual(entry["streams"], [])
+        self.assertEqual(plugin._state["chats"]["stream-a"]["attempts"], 0)
+        self.assertEqual(plugin._state["settings"]["state_version"], plugin_module._STATE_VERSION)
+        self.assertIn(("stream-a", "https://sspai.com/post/1"), plugin._recent_reads)
 
 
 if __name__ == "__main__":
