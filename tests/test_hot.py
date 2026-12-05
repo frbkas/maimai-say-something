@@ -19,7 +19,6 @@ class ResolveTests(unittest.TestCase):
             "https://www.toutiao.com/trending/77/": ("头条热榜", "https://www.toutiao.com/trending/77/"),
             "https://www.toutiao.com/article/88": ("头条热榜", "https://www.toutiao.com/article/88"),
             "https://www.v2ex.com/t/99": ("V2EX", "https://www.v2ex.com/t/99"),
-            "https://m.baidu.com/s?word=x": ("百度热搜", "https://m.baidu.com/s?word=x"),
         }
         for raw, expected in cases.items():
             with self.subTest(raw=raw):
@@ -34,11 +33,11 @@ class ResolveTests(unittest.TestCase):
                          "https://www.bilibili.com/video/BV1xx411c7mD")
         self.assertEqual(bilibili.resolve("https://www.bilibili.com/video/av123"), "")
 
-    def test_resolve_article_covers_new_sources(self) -> None:
-        self.assertEqual(plugin.resolve_article("https://www.douyin.com/hot/42"),
+    def test_resolve_covers_new_sources(self) -> None:
+        self.assertEqual(hot.resolve("https://www.douyin.com/hot/42"),
                          ("抖音热点", "https://www.douyin.com/hot/42"))
-        self.assertEqual(plugin.resolve_article("https://www.bilibili.com/video/BV1xx411c7mD"),
-                         ("B站热门", "https://www.bilibili.com/video/BV1xx411c7mD"))
+        self.assertEqual(bilibili.resolve("https://www.bilibili.com/video/BV1xx411c7mD"),
+                         "https://www.bilibili.com/video/BV1xx411c7mD")
 
 
 class ParseTests(unittest.TestCase):
@@ -69,12 +68,6 @@ class ParseTests(unittest.TestCase):
             [{"id": 9, "title": "标题", "created": self.now, "content_rendered": "<p>正文</p>",
               "node": {"name": "tech"}}], self.now)
         self.assertEqual((rows[0].url, rows[0].excerpt), ("https://www.v2ex.com/t/9", "tech · 正文"))
-
-    def test_baidu_nested_cards(self) -> None:
-        rows = hot.HOT_SOURCES["百度热搜"].parse(
-            {"data": {"cards": [{"content": [{"content": [{"word": "热词", "url": "https://m.baidu.com/s?word=热词"}]}]}]}},
-            self.now)
-        self.assertEqual(rows[0].title, "热词")
 
     def test_empty_payload_raises(self) -> None:
         with self.assertRaises(ValueError):
@@ -110,6 +103,27 @@ class QuotaTests(unittest.TestCase):
 
     def test_empty_rows(self) -> None:
         self.assertEqual(plugin._quota_pick([], 12, 3, {}), [])
+
+
+class TitleFlowTests(unittest.TestCase):
+    """编号进上下文、链接留在插件里：这两件事一旦串位，用户就会收到打不开的链接。"""
+
+    def test_article_id_is_stable_and_short(self) -> None:
+        first = plugin._article_id("https://www.ithome.com/1/035/001.htm")
+        self.assertEqual(first, plugin._article_id("https://www.ithome.com/1/035/001.htm"))
+        self.assertEqual(len(first), 8)
+        self.assertNotEqual(first, plugin._article_id("https://www.ithome.com/1/035/002.htm"))
+
+    def test_share_text_inlines_unopenable_sources(self) -> None:
+        text = plugin._share_text("知乎热榜", "标题", "摘要", "https://www.zhihu.com/question/1", "吐槽")
+        self.assertIn("吐槽", text)
+        self.assertIn("【知乎热榜】标题", text)
+        self.assertNotIn("https://", text)
+
+    def test_share_text_keeps_link_for_openable_sources(self) -> None:
+        self.assertEqual(
+            plugin._share_text("IT之家", "标题", "", "https://www.ithome.com/1/035/001.htm", "吐槽"),
+            "吐槽\nhttps://www.ithome.com/1/035/001.htm")
 
 
 class SourceTestTextTests(unittest.TestCase):

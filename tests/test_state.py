@@ -292,7 +292,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.7.1")
+        self.assertEqual(model.plugin.config_version, "1.7.2")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -393,27 +393,29 @@ class PromptCandidateTests(StateTestCase):
         for index in range(6):
             rows.append(article(f"https://sspai.com/post/{index}", self.now - index * 60,
                                 source="少数派", title="派"))
-        for row in rows:
-            row["summary"] = "摘" * 200
         self.plugin._state["articles"] = {row["url"]: row for row in rows}
 
-    def test_candidates_are_capped(self) -> None:
-        picked = self.plugin._prompt_candidates(self.now, "stream-a")
-        self.assertLessEqual(len(picked), plugin_module._PROMPT_CANDIDATES)
+    def test_candidates_are_plain_numbered_titles(self) -> None:
+        lines = self.plugin._prompt_candidates(self.now, "stream-a")
+        self.assertEqual(len(lines), 18)
+        for line in lines:
+            self.assertRegex(line, r"^[0-9a-f]{8}｜[^｜]+｜.+$")
+            self.assertNotIn("http", line)
 
-    def test_every_source_gets_a_slot(self) -> None:
-        picked = self.plugin._prompt_candidates(self.now, "stream-a")
-        self.assertIn("少数派", {row["source"] for row in picked})
-
-    def test_summary_is_truncated(self) -> None:
-        picked = self.plugin._prompt_candidates(self.now, "stream-a")
-        self.assertTrue(all(len(row["summary"]) <= plugin_module._PROMPT_SUMMARY_CHARS for row in picked))
+    def test_long_title_is_clipped(self) -> None:
+        row = article("https://www.ithome.com/1/035/999.htm", self.now, title="长" * 120)
+        self.plugin._state["articles"][row["url"]] = row
+        lines = self.plugin._prompt_candidates(self.now, "stream-a")
+        self.assertTrue(any(line.endswith("…") for line in lines))
 
     def test_shared_article_is_left_out(self) -> None:
         first = self.plugin._prompt_candidates(self.now, "stream-a")[0]
-        self.plugin._mark_shared(first["url"], self.now, "stream-a")
-        again = {row["url"] for row in self.plugin._prompt_candidates(self.now, "stream-a")}
-        self.assertNotIn(first["url"], again)
+        code = first.split("｜")[0]
+        row = next(row for row in self.plugin._state["articles"].values()
+                   if plugin_module._article_id(row["url"]) == code)
+        self.plugin._mark_shared(row["url"], self.now, "stream-a")
+        again = [line.split("｜")[0] for line in self.plugin._prompt_candidates(self.now, "stream-a")]
+        self.assertNotIn(code, again)
 
 
 class StateUpgradeTests(StateTestCase):
