@@ -292,7 +292,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.7.0")
+        self.assertEqual(model.plugin.config_version, "1.7.1")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
