@@ -3,10 +3,14 @@
 这些来源都只有公开榜单，没有可匿名抓取的正文；正文工具会给模型一段
 「标题 + 摘要/热度」的短资料，并明确告知没有正文，避免它编内容。
 每个来源单独失败，不影响其它来源。
+
+知乎从 2026-12-05 起对无登录请求统一返回 403（unhuman 风控），这里加了一层
+tophub 镜像兜底：接口还能用就直连，被拦就解析镜像页，两个都失败才报错。
 """
 from __future__ import annotations
 
 import html
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -17,9 +21,12 @@ import aiohttp
 
 from .feeds import Article
 
+_LOG = logging.getLogger(__name__)
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 _JSON_HEADERS = {"Accept": "application/json, text/plain, */*"}
+# 知乎直连被风控后用的公开镜像页（tophub 聚合的知乎热榜）。
+_ZHIHU_TOPHUB = "https://tophub.today/n/mproPpoq6O"
 
 
 def _strip(markup: str) -> str:
@@ -68,6 +75,43 @@ def _parse_zhihu(payload: Any, now: float) -> list[Article]:
     if not rows:
         raise ValueError("知乎热榜没有可识别条目")
     return rows
+
+
+_ZHIHU_MIRROR_ROW = re.compile(
+    r'<div><a href="(https://www\.zhihu\.com/question/\d+)"[^>]*>(.*?)</a></div>', re.S)
+
+
+def _parse_zhihu_tophub(markup: str, now: float) -> list[Article]:
+    """解析 tophub 镜像页里的知乎热榜条目（标题 + 问题链接）。"""
+    rows = []
+    seen: set[str] = set()
+    for url, raw_title in _ZHIHU_MIRROR_ROW.findall(markup or ""):
+        title = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", raw_title)).split())[:160]
+        if not title or url in seen:
+            continue
+        seen.add(url)
+        rows.append(Article("知乎热榜", title, url, now, ""))
+    if not rows:
+        raise ValueError("知乎热榜镜像没有可识别条目")
+    return rows
+
+
+async def _fetch_zhihu(client: aiohttp.ClientSession, now: float) -> list[Article]:
+    """先直连知乎接口；被 unhuman 风控拦下就退回 tophub 镜像。"""
+    try:
+        payload = await _payload(client, "https://api.zhihu.com/topstory/hot-list?limit=30",
+                                 "https://www.zhihu.com/hot")
+        return _parse_zhihu(payload, now)
+    except (ValueError, TimeoutError, aiohttp.ClientError):
+        _LOG.info("知乎热榜直连不可用，改用 tophub 镜像")
+    async with client.get(_ZHIHU_TOPHUB,
+                          headers={**_JSON_HEADERS, "User-Agent": _UA,
+                                   "Referer": "https://tophub.today/"},
+                          allow_redirects=False) as response:
+        if response.status != 200:
+            raise ValueError(f"知乎镜像 HTTP {response.status}")
+        markup = await response.text()
+    return _parse_zhihu_tophub(markup, now)
 
 
 # ---------------------------------------------------------------- 抖音热点
@@ -214,13 +258,14 @@ class HotSource:
     parse: Callable[[Any, float], list[Article]]
     note: str
     read: Callable[[aiohttp.ClientSession, str, dict[str, Any]], Awaitable[str]] | None = None
+    fetch: Callable[[aiohttp.ClientSession, float], Awaitable[list[Article]]] | None = None
 
 
 HOT_SOURCES: dict[str, HotSource] = {
     spec.name: spec
     for spec in (
-        HotSource("知乎热榜", _match_zhihu, "https://api.zhihu.com/topstory/hot-list?limit=30",
-                  "https://www.zhihu.com/hot", _parse_zhihu, "知乎热榜"),
+        HotSource("知乎热榜", _match_zhihu, "", "", _parse_zhihu, "知乎热榜",
+                  fetch=_fetch_zhihu),
         HotSource("抖音热点", _match_douyin,
                   "https://www.douyin.com/aweme/v1/web/hot/search/list/"
                   "?device_platform=webapp&aid=6383&channel=channel_pc_web&detail_list=1",
@@ -249,6 +294,8 @@ def resolve(raw: str) -> tuple[str, str]:
 
 async def fetch(client: aiohttp.ClientSession, source: str, now: float) -> list[Article]:
     spec = HOT_SOURCES[source]
+    if spec.fetch is not None:
+        return await spec.fetch(client, now)
     payload = await _payload(client, spec.request, spec.referer)
     return spec.parse(payload, now)
 

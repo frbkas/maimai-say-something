@@ -140,5 +140,24 @@ class SourceTestTextTests(unittest.TestCase):
         self.assertEqual(plugin._source_test_text("V2EX", {}), "【来源测试·V2EX】\n")
 
 
+class ZhihuMirrorTests(unittest.TestCase):
+    def test_parses_tophub_rows(self) -> None:
+        markup = (
+            '<td class="al"><div><a href="https://www.zhihu.com/question/1" target="_blank">'
+            '如何看待 &quot;小林制药&quot; 事件？</a></div></td>'
+            '<td class="al"><div><a href="https://www.zhihu.com/question/2">第二<b>题</b></a></div></td>'
+        )
+        rows = hot._parse_zhihu_tophub(markup, 1.0)
+        self.assertEqual(
+            [(row.title, row.url) for row in rows],
+            [('如何看待 "小林制药" 事件？', "https://www.zhihu.com/question/1"),
+             ("第二 题", "https://www.zhihu.com/question/2")],
+        )
+
+    def test_empty_markup_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            hot._parse_zhihu_tophub("<html></html>", 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
