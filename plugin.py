@@ -330,8 +330,8 @@ class FeedConfig(PluginConfigBase):
     })
     share_card: bool = Field(default=False, json_schema_extra={
         "label": "分享时发送链接卡片", "order": 2,
-        "hint": "通过 QQ 的 JSON 卡片发送标题和链接，点卡片可跳转；QQ 可能风控或丢弃自定义卡片，"
-                "发送失败会自动回落成文字。建议先在小群用 /资讯卡片测试 验证。",
+        "hint": "仅 SnowLuma/NapCat 等支持 send.custom 的适配器有效；QQ 官方适配器不支持 JSON 卡片，"
+                "开启后会自动回落成文字。建议先在小群用 /资讯卡片测试 验证。",
     })
 
 
