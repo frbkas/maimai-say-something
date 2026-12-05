@@ -112,5 +112,19 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(plugin._quota_pick([], 12, 3, {}), [])
 
 
+class SourceTestTextTests(unittest.TestCase):
+    def test_keeps_title_and_real_link(self) -> None:
+        text = plugin._source_test_text("微博热搜", {"title": "测试标题", "url": "https://s.weibo.com/weibo?q=x"})
+        self.assertEqual(text, "【来源测试·微博热搜】测试标题\nhttps://s.weibo.com/weibo?q=x")
+
+    def test_truncates_long_title(self) -> None:
+        text = plugin._source_test_text("知乎热榜", {"title": "长" * 200, "url": "https://www.zhihu.com/question/1"})
+        title = text.split("\n", 1)[0]
+        self.assertLessEqual(len(title), len("【来源测试·知乎热榜】") + 80)
+
+    def test_missing_fields_do_not_crash(self) -> None:
+        self.assertEqual(plugin._source_test_text("V2EX", {}), "【来源测试·V2EX】\n")
+
+
 if __name__ == "__main__":
     unittest.main()

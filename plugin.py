@@ -116,6 +116,14 @@ def _title_key(title: str) -> str:
     return re.sub(r"[\s#【】\[\]()（）!！?？:：,，.。\"'“”‘’|｜·/\\-]+", "", title or "").lower()[:24]
 
 
+def _source_test_text(source: str, row: dict) -> str:
+    """来源测试消息：和真实分享一样是「一句吐槽 + 链接」，前面标来源方便逐条核对。"""
+    title = str(row.get("title") or "").strip()
+    if len(title) > 80:
+        title = title[:79] + "…"
+    return f"【来源测试·{source}】{title}\n{row.get('url', '')}"
+
+
 def _quota_pick(rows: list[dict], total: int, per_source: int, weights: Mapping[str, int]) -> list[dict]:
     """按来源配额挑候选：每个来源保底一条，按权重轮转补位，单源有上限。
 
@@ -189,7 +197,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.7.0", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.7.1", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -668,6 +676,63 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
                 return await self._command_reply(stream_id, "试跑未确认入队，请查看麦叠没话找话日志。")
         self._get_logger().info("资讯试跑已入队，候选=%d", count)
         return True, None, False
+
+    @Command(
+        "say_something_sources_test",
+        description="/资讯来源测试 给每个启用的来源各发一条，验证真实分享格式",
+        pattern=r"^/资讯来源测试\s*$",
+        timeout_ms=90000,
+    )
+    async def sources_test_command(
+        self, stream_id: str = "", platform: str = "", is_local_operator: bool = False, **kwargs: Any,
+    ) -> tuple[bool, str | None, bool]:
+        if not self.config.plugin.enabled or not stream_id:
+            return True, None, False
+        if not is_local_operator and stream_id not in self._target_streams():
+            return await self._command_reply(stream_id, "麦叠没话找话只在设置选中的会话可用。")
+        wait = self._command_wait(stream_id)
+        if wait > 0:
+            return await self._command_reply(stream_id, f"刚发过，{math.ceil(wait)} 秒后再来。")
+        self._command_at[stream_id] = time.time()
+        rows = self._candidates(time.time(), stream_id)
+        picked = {source: next((row for row in rows if row["source"] == source), None) for source in self._enabled_sources()}
+        sent = 0
+        missing: list[str] = []
+        for source, row in picked.items():
+            if row is None:
+                missing.append(source)
+                continue
+            await self.ctx.send.text(_source_test_text(source, row), stream_id)
+            sent += 1
+            await asyncio.sleep(0.4)
+        self._get_logger().info("资讯来源格式测试，发送 %d 条，缺条目 %s", sent, missing)
+        note = f"已按真实分享格式给 {sent} 个来源各发一条。"
+        if missing:
+            note += f" 暂无有效条目而跳过：{'、'.join(missing)}。"
+        return await self._command_reply(stream_id, note)
+
+    @Command(
+        "say_something_sources_preview",
+        description="/资讯来源预览 不实际发送，列出每个来源一条候选的分享文案",
+        pattern=r"^/资讯来源预览\s*$",
+        timeout_ms=45000,
+    )
+    async def sources_preview_command(
+        self, stream_id: str = "", platform: str = "", is_local_operator: bool = False, **kwargs: Any,
+    ) -> tuple[bool, str | None, bool]:
+        if not self.config.plugin.enabled or not stream_id:
+            return True, None, False
+        if not is_local_operator and stream_id not in self._target_streams():
+            return await self._command_reply(stream_id, "麦叠没话找话只在设置选中的会话可用。")
+        rows = self._candidates(time.time(), stream_id)
+        lines: list[str] = []
+        for source in self._enabled_sources():
+            row = next((row for row in rows if row["source"] == source), None)
+            if row is None:
+                lines.append(f"〔{source}〕暂无有效条目")
+            else:
+                lines.append(_source_test_text(source, row))
+        return await self._command_reply(stream_id, "\n\n".join(lines)[:1800] or "当前没有可预览的来源。")
 
     async def _command_reply(self, stream_id: str, text: str) -> tuple[bool, str | None, bool]:
         sent = await self.ctx.send.text(text, stream_id)
