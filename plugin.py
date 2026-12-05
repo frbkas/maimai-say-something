@@ -148,33 +148,6 @@ def _share_text(source: str, title: str, excerpt: str, canonical: str, remark: s
     return f"{remark}\n{canonical}" if remark else canonical
 
 
-def _link_card(source: str, title: str, excerpt: str, canonical: str) -> dict[str, Any]:
-    """QQ 结构化分享卡片。
-
-    SnowLuma/NapCat 适配器支持 SDK 的 send.custom("json", ...)，出站会编码成
-    OneBot 的 json 段；QQ 对自定义卡片有风控，发送失败时调用方回落到文字。
-    """
-    title = " ".join(str(title or "").split())[:80] or "资讯"
-    desc = " ".join(str(excerpt or "").split())[:80]
-    if source == BILIBILI:
-        return {
-            "app": "com.tencent.miniapp_01",
-            "desc": "哔哩哔哩",
-            "view": "miniapp",
-            "ver": "0.0.0.1",
-            "prompt": f"[分享] {title}",
-            "meta": {"detail_1": {"title": title, "desc": "哔哩哔哩", "qqdocurl": canonical}},
-        }
-    return {
-        "app": "com.tencent.structmsg",
-        "desc": "新闻",
-        "view": "news",
-        "ver": "0.0.0.1",
-        "prompt": f"[分享] {title}",
-        "meta": {"news": {"title": title, "desc": desc or source, "jumpUrl": canonical, "tag": source}},
-    }
-
-
 def _quota_pick(rows: list[dict], total: int, per_source: int, weights: Mapping[str, int]) -> list[dict]:
     """按来源配额挑候选：每个来源保底一条，按权重轮转补位，单源有上限。
 
@@ -254,7 +227,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.7.4", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.7.3", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -327,11 +300,6 @@ class FeedConfig(PluginConfigBase):
         "label": "资讯来源", "order": 1,
         "hint": "默认开启 5 个能读到正文/摘要的来源：IT之家、少数派、B站热门、V2EX、知乎热榜。"
                 "微博热搜/头条热榜/抖音热点只有标题、广告和时政偏多，默认关闭，需要时在面板勾选。",
-    })
-    share_card: bool = Field(default=False, json_schema_extra={
-        "label": "分享时发送链接卡片", "order": 2,
-        "hint": "仅 SnowLuma/NapCat 等支持 send.custom 的适配器有效；QQ 官方适配器不支持 JSON 卡片，"
-                "开启后会自动回落成文字。建议先在小群用 /资讯卡片测试 验证。",
     })
 
 
@@ -788,35 +756,6 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         return await self._command_reply(stream_id, note)
 
     @Command(
-        "say_something_card_test",
-        description="/资讯卡片测试 用一条候选试发 QQ 链接卡片，失败会自动回落成文字",
-        pattern=r"^/资讯卡片测试\s*$",
-        timeout_ms=45000,
-    )
-    async def card_test_command(
-        self, stream_id: str = "", platform: str = "", is_local_operator: bool = False, **kwargs: Any,
-    ) -> tuple[bool, str | None, bool]:
-        if not self.config.plugin.enabled or not stream_id:
-            return True, None, False
-        if not is_local_operator and stream_id not in self._target_streams():
-            return True, "麦叠没话找话只在设置选中的会话可用。", True
-        rows = self._candidates(time.time(), stream_id)
-        if not rows:
-            return True, "当前没有可用的候选，等下一轮抓取再试。", True
-        row = rows[0]
-        card = _link_card(row["source"], row["title"], str(row.get("excerpt") or ""), row["url"])
-        sent: Any = None
-        try:
-            sent = await self.ctx.send.custom("json", card, stream_id)
-        except Exception:
-            self._get_logger().exception("资讯卡片测试发送异常")
-        if sent is True:
-            return True, "卡片已发出。如果 QQ 里没显示，说明被风控丢弃了，建议关掉面板里的「分享时发送链接卡片」。", True
-        fallback = _source_test_text(row["source"], row)
-        await self.ctx.send.text(fallback, stream_id)
-        return True, "卡片没发出去，已回落成文字；可以继续用文字分享。", True
-
-    @Command(
         "say_something_sources_preview",
         description="/资讯来源预览 不实际发送，列出每个来源一条候选的分享文案",
         pattern=r"^/资讯来源预览\s*$",
@@ -932,16 +871,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         remark = str(comment or "").strip()[:200]
         excerpt = str(row.get("excerpt") or "")[:120]
         text = _share_text(source, row["title"], excerpt, canonical, remark)
-        sent: Any = None
-        if self.config.feeds.share_card:
-            card = _link_card(source, row["title"], excerpt, canonical)
-            try:
-                sent = await self.ctx.send.custom("json", card, stream_id)
-            except Exception:
-                self._get_logger().exception("链接卡片发送异常，回落文字 %s", canonical)
-                sent = None
-        if sent is not True:
-            sent = await self.ctx.send.text(text, stream_id)
+        sent = await self.ctx.send.text(text, stream_id)
         if sent is not True:
             self._get_logger().warning("资讯发送未成功 %s: %s", canonical, sent)
             return {"success": False, "error": "没有发出去，可以改用 reply 简短说一句。"}
