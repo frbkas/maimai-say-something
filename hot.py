@@ -1,4 +1,4 @@
-"""标题级热门来源（知乎/抖音/微博/头条/V2EX/百度）的抓取与读取。
+"""标题级热门来源（知乎/抖音/微博/头条/V2EX）的抓取与读取。
 
 这些来源都只有公开榜单，没有可匿名抓取的正文；正文工具会给模型一段
 「标题 + 摘要/热度」的短资料，并明确告知没有正文，避免它编内容。
@@ -205,35 +205,6 @@ async def _read_v2ex(client: aiohttp.ClientSession, canonical: str, row: dict[st
     return _note(row, "V2EX 热门")
 
 
-# ---------------------------------------------------------------- 百度热搜
-
-def _match_baidu(raw: str) -> str:
-    parts = urlsplit(raw.strip())
-    if parts.netloc.lower() not in {"m.baidu.com", "www.baidu.com"}:
-        return ""
-    if parts.path != "/s" or "word=" not in parts.query:
-        return ""
-    return urlunsplit(("https", parts.netloc.lower(), parts.path, parts.query, ""))
-
-
-def _parse_baidu(payload: Any, now: float) -> list[Article]:
-    cards = (((payload or {}).get("data") or {}).get("cards") or [])
-    rows = []
-    for card in cards:
-        for group in ((card or {}).get("content") or []):
-            for item in (group or {}).get("content") or []:
-                if not isinstance(item, dict):
-                    continue
-                word = " ".join(str(item.get("word") or "").split())[:160]
-                url = _match_baidu(str(item.get("url") or ""))
-                if not word or not url:
-                    continue
-                rows.append(Article("百度热搜", word, url, now, ""))
-    if not rows:
-        raise ValueError("百度热搜没有可识别条目")
-    return rows
-
-
 @dataclass(frozen=True)
 class HotSource:
     name: str
@@ -261,9 +232,6 @@ HOT_SOURCES: dict[str, HotSource] = {
                   "https://www.toutiao.com/", _parse_toutiao, "头条热榜"),
         HotSource("V2EX", _match_v2ex, "https://www.v2ex.com/api/topics/hot.json",
                   "https://www.v2ex.com/", _parse_v2ex, "V2EX 热门", _read_v2ex),
-        HotSource("百度热搜", _match_baidu,
-                  "https://top.baidu.com/api/board?platform=wise&tab=realtime",
-                  "https://top.baidu.com/board?tab=realtime", _parse_baidu, "百度热搜"),
     )
 }
 
