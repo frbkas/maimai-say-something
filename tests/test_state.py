@@ -292,7 +292,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.7.3")
+        self.assertEqual(model.plugin.config_version, "1.7.4")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -316,6 +316,26 @@ class ConfigModelTests(unittest.TestCase):
         self.assertTrue(plugin_module._quiet(at(2026, 12, 2, 23), chat))
         self.assertTrue(plugin_module._quiet(at(2026, 12, 2, 5), chat))
         self.assertFalse(plugin_module._quiet(at(2026, 12, 2, 12), chat))
+
+
+class CardTests(unittest.TestCase):
+    """链接卡片只带展示字段，跳转地址放 qqdocurl/jumpUrl，字段名要和 QQ 卡片一致。"""
+
+    def test_bilibili_uses_miniapp_card(self) -> None:
+        card = plugin_module._link_card("B站热门", "标题" * 60, "简介", "https://www.bilibili.com/video/BV1xx411c7mD")
+        self.assertEqual(card["app"], "com.tencent.miniapp_01")
+        self.assertEqual(card["meta"]["detail_1"]["qqdocurl"], "https://www.bilibili.com/video/BV1xx411c7mD")
+        self.assertLessEqual(len(card["meta"]["detail_1"]["title"]), 80)
+
+    def test_other_sources_use_news_card(self) -> None:
+        card = plugin_module._link_card("IT之家", "标题", "摘要", "https://www.ithome.com/0/755/125.htm")
+        self.assertEqual(card["app"], "com.tencent.structmsg")
+        self.assertEqual(card["meta"]["news"]["jumpUrl"], "https://www.ithome.com/0/755/125.htm")
+        self.assertEqual(card["meta"]["news"]["tag"], "IT之家")
+
+    def test_empty_title_falls_back(self) -> None:
+        card = plugin_module._link_card("知乎热榜", "   ", "", "https://www.zhihu.com/question/1")
+        self.assertEqual(card["meta"]["news"]["title"], "资讯")
 
 
 class SharedScopeTests(StateTestCase):
