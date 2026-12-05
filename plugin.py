@@ -12,6 +12,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -21,9 +22,11 @@ from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBa
 from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
 from pydantic import model_validator
 
+from . import bilibili, hot
 from .feeds import (
-    FEEDS, extract_body, fetch, refresh, remember, resolve_article, select_candidates, window_start,
+    BILIBILI, FEEDS, extract_body, fetch, refresh, remember, resolve_article, select_candidates, window_start,
 )
+from .hot import HOT_SOURCES
 from .panel import ReaderPanelMixin
 
 _LOG = logging.getLogger(__name__)
@@ -47,10 +50,16 @@ _DAY = 86400.0
 # 状态文件结构版本：2 起 shared 带会话维度、attempts 只统计"真开口过"的轮次；
 # 3 起升级时作废旧版本留下的熔断暂停（请求前摘旧任务已经取代熔断兜底）。
 _STATE_VERSION = 3
+# 所有可选的资讯来源：两个 RSS、B 站热门、六个标题级热门榜。
+ALL_SOURCES: tuple[str, ...] = (*FEEDS, BILIBILI, *HOT_SOURCES)
 # 提示词里只放这么多候选，避免一次塞进几百条把上下文撑爆。
-_PROMPT_CANDIDATES = 8
-_PROMPT_PER_SOURCE = 4
+_PROMPT_CANDIDATES = 12
+_PROMPT_PER_SOURCE = 3
 _PROMPT_SUMMARY_CHARS = 60
+# 队列总量上限：标题级来源每半小时就能带回几十条，不设上限会越滚越大。
+_QUEUE_LIMIT = 300
+# 有公开正文的来源权重高一点，剩下三名额外名额优先给它们；标题级来源保底一条。
+_SOURCE_WEIGHT = {source: 2 for source in (*FEEDS, BILIBILI, "V2EX")}
 # 读过正文的记录保留半小时，够模型读完再决定发不发。
 _READ_TTL = 1800.0
 # 已经排队但还没被消费的任务，最多挡多久再允许重新排队（必须明显小于最小阶梯）。
@@ -102,6 +111,55 @@ def _is_own_proactive_item(item: Any) -> bool:
     return head.startswith(_PROACTIVE_MARKER) and _PLUGIN_ID_MARKER in head
 
 
+def _title_key(title: str) -> str:
+    """标题去重键：去掉标点、空白和话题号，只比较前 24 个字符。"""
+    return re.sub(r"[\s#【】\[\]()（）!！?？:：,，.。\"'“”‘’|｜·/\\-]+", "", title or "").lower()[:24]
+
+
+def _quota_pick(rows: list[dict], total: int, per_source: int, weights: Mapping[str, int]) -> list[dict]:
+    """按来源配额挑候选：每个来源保底一条，按权重轮转补位，单源有上限。
+
+    这样既有正文的来源不会被标题级榜单挤没，标题级来源也不会一条都进不去。
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(row["source"], []).append(row)
+    if not groups or total <= 0:
+        return []
+    order = sorted(groups, key=lambda source: (-weights.get(source, 1), -groups[source][0]["published"]))
+    picked: list[dict] = []
+    seen: set[str] = set()
+
+    def take(source: str) -> bool:
+        if sum(1 for row in picked if row["source"] == source) >= per_source:
+            return False
+        for row in groups[source]:
+            if any(row is chosen for chosen in picked):
+                continue
+            key = _title_key(row["title"])
+            if key and key in seen:
+                continue
+            picked.append(row)
+            if key:
+                seen.add(key)
+            return True
+        return False
+
+    for source in order:
+        if len(picked) >= total:
+            break
+        take(source)
+    while len(picked) < total:
+        progressed = False
+        for source in order:
+            if len(picked) >= total:
+                break
+            progressed = take(source) or progressed
+        if not progressed:
+            break
+    return sorted(picked, key=lambda row: row["published"], reverse=True)[:total]
+
+
 def _clamp_idle(chat: Mapping[str, Any]) -> dict[str, Any]:
     """把低于下限的静默窗口抬到下限本身；手改 toml 或旧配置都走这里。"""
     updated = dict(chat)
@@ -131,7 +189,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.6.3", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.7.0", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -198,7 +256,11 @@ class FeedConfig(PluginConfigBase):
     __ui_order__ = 2
     poll_seconds: int = Field(default=1800, ge=60, json_schema_extra={
         "label": "抓取间隔（秒）", "order": 0,
-        "hint": "多久去 IT之家和少数派看一次新条目，默认 1800（30 分钟），最短 60。",
+        "hint": "多久去各来源看一次新条目，默认 1800（30 分钟），最短 60。",
+    })
+    sources: list[str] = Field(default_factory=lambda: list(ALL_SOURCES), json_schema_extra={
+        "label": "资讯来源", "order": 1,
+        "hint": "默认全选。取消勾选的来源不再抓取，也不会出现在候选里；面板按来源多选。",
     })
 
 
@@ -270,6 +332,10 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             if clamped != dict(chat):
                 _LOG.warning("静默窗口低于 30 分钟，已抬回下限 %s 小时", _MIN_IDLE_SECONDS / 3600.0)
                 config["chat"] = clamped
+        feeds = config.get("feeds")
+        if isinstance(feeds, Mapping) and not feeds.get("sources"):
+            # 旧配置没有来源列表：升级后按全选处理，避免升级即断流。
+            config["feeds"] = {**feeds, "sources": list(ALL_SOURCES)}
         normalized, changed = super().normalize_plugin_config(config)
         return normalized, changed or config != config_data
 
@@ -445,29 +511,31 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         self._state["shared"] = keep
         self._save()
 
+    def _enabled_sources(self) -> tuple[str, ...]:
+        """面板里勾选的来源；全不选或全是旧名字时退回全选。"""
+        configured = getattr(self._plugin_config_instance, "feeds", None)
+        names = getattr(configured, "sources", None) if configured is not None else None
+        selected = [name for name in (names or ALL_SOURCES) if name in ALL_SOURCES]
+        return tuple(dict.fromkeys(selected)) or ALL_SOURCES
+
     def _candidates(self, now: float, stream: str = "") -> list[dict]:
         """Return fresh articles that have not been pushed to this chat yet."""
+        enabled = set(self._enabled_sources())
         shared = self._shared_recent(now, stream)
-        return [row for row in select_candidates(self._state["articles"], now) if row["url"] not in shared]
+        return [row for row in select_candidates(self._state["articles"], now)
+                if row["url"] not in shared and row["source"] in enabled]
 
     def _prompt_candidates(self, now: float, stream: str = "") -> list[dict]:
-        """给模型的候选：条数封顶、每个来源留几个名额、摘要截短，避免撑爆提示词。"""
-        picked: list[dict] = []
-        per_source: Counter = Counter()
-        for row in self._candidates(now, stream):
-            if len(picked) >= _PROMPT_CANDIDATES:
-                break
-            if per_source[row["source"]] >= _PROMPT_PER_SOURCE:
-                continue
-            per_source[row["source"]] += 1
-            picked.append({
-                "source": row["source"],
-                "title": row["title"],
-                "published": row["published"],
-                "url": row["url"],
-                "summary": str(row.get("summary") or "")[:_PROMPT_SUMMARY_CHARS],
-            })
-        return picked
+        """给模型的候选：条数封顶、按来源配额分配、摘要截短，避免撑爆提示词。"""
+        rows = _quota_pick(self._candidates(now, stream), _PROMPT_CANDIDATES,
+                           _PROMPT_PER_SOURCE, _SOURCE_WEIGHT)
+        return [{
+            "source": row["source"],
+            "title": row["title"],
+            "published": row["published"],
+            "url": row["url"],
+            "summary": str(row.get("excerpt") or "")[:_PROMPT_SUMMARY_CHARS],
+        } for row in rows]
 
     def _target_streams(self) -> tuple[str, ...]:
         if self._plugin_config_instance is None:
@@ -612,13 +680,13 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         shared = self._shared_recent(now, stream)
         shared_count = sum(1 for row in articles if row["url"] in shared)
         lines = [f"麦叠没话找话 · 共 {len(articles)} 条 · 已发 {shared_count} 条"]
-        for source in FEEDS:
+        for source in self._enabled_sources():
             status = self._feed_status.get(source)
             state = "上次抓取失败" if status is False else "抓取成功" if status is True else "等待抓取"
             lines.append(f"{source}：{counts[source]} 条 · {state}")
         zone = ZoneInfo("Asia/Shanghai")
         index = 0
-        for source in FEEDS:
+        for source in self._enabled_sources():
             rows = [row for row in articles if row["source"] == source]
             if not rows:
                 continue
@@ -646,12 +714,17 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             return {"success": False, "error": "请使用候选中仍在有效期内的链接。"}
         try:
             async with self._http_client() as client:
-                body = extract_body(source, await fetch(client, canonical))
+                if source in HOT_SOURCES:
+                    body = await hot.read(client, source, canonical, row)
+                elif source == BILIBILI:
+                    body = await bilibili.read(client, canonical, row)
+                else:
+                    body = extract_body(source, await fetch(client, canonical))
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             self._get_logger().warning("%s 正文读取失败 %s: %s", source, canonical, exc)
             return {"success": False, "error": "正文暂时读不到，请改选其他话题。"}
         if not body:
-            return {"success": False, "error": "网页没有可读取的公开正文，请改选其他话题。"}
+            return {"success": False, "error": "这条没有可读取的公开正文，请改选其他话题。"}
         body = body[:_BODY_CHARS]
         self._get_logger().info("已读%s正文 %d 字: %s", source, len(body), canonical)
         self._recent_reads[(stream_id, canonical)] = time.time()
@@ -712,21 +785,40 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
                     self._get_logger().exception("资讯轮询异常")
                 await asyncio.sleep(self.config.feeds.poll_seconds)
 
+    async def _fetch_source(self, client: aiohttp.ClientSession, source: str, now: float) -> list:
+        if source in FEEDS:
+            return await refresh(client, source, now)
+        if source == BILIBILI:
+            return await bilibili.fetch_hot(client, now)
+        if source in HOT_SOURCES:
+            return await hot.fetch(client, source, now)
+        raise ValueError(f"未知资讯来源: {source}")
+
+    def _trim_queue(self) -> None:
+        """队列超过上限时按时间丢最旧的，标题级榜单不会把状态越滚越大。"""
+        queue = self._state["articles"]
+        if len(queue) <= _QUEUE_LIMIT:
+            return
+        kept = sorted(queue.items(), key=lambda item: item[1]["published"], reverse=True)[:_QUEUE_LIMIT]
+        self._state["articles"] = dict(kept)
+
     async def _poll_feeds(self, client: aiohttp.ClientSession) -> None:
         async with self._poll_lock:
             now = time.time()
             queue = self._state["articles"]
-            results = await asyncio.gather(*(refresh(client, source, now) for source in FEEDS), return_exceptions=True)
-            for source, result in zip(FEEDS, results, strict=True):
-                if isinstance(result, (aiohttp.ClientError, TimeoutError, ValueError, SyntaxError)):
+            sources = self._enabled_sources()
+            results = await asyncio.gather(
+                *(self._fetch_source(client, source, now) for source in sources), return_exceptions=True,
+            )
+            for source, result in zip(sources, results, strict=True):
+                if isinstance(result, BaseException):
                     self._feed_status[source] = False
                     self._get_logger().warning("资讯读取失败 %s: %s", source, result)
                     continue
-                if isinstance(result, BaseException):
-                    raise result
                 self._feed_status[source] = True
                 remember(queue, result, now)
                 self._get_logger().info("资讯订阅本轮收录 %d 条: %s", len(result), source)
+            self._trim_queue()
             self._save()
 
     async def _sync(self) -> int:
