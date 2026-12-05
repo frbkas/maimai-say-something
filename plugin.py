@@ -52,6 +52,9 @@ _DAY = 86400.0
 _STATE_VERSION = 3
 # 所有可选的资讯来源：两个 RSS、B 站热门、五个标题级热门榜。
 ALL_SOURCES: tuple[str, ...] = (*FEEDS, BILIBILI, *HOT_SOURCES)
+# 默认只开「有正文/摘要可读」的 5 个来源；微博/头条/抖音这类纯热搜默认关闭，
+# 需要的话在面板里勾上即可，不会把一整榜的广告和八卦塞进候选。
+DEFAULT_SOURCES: tuple[str, ...] = (*FEEDS, BILIBILI, "V2EX", "知乎热榜")
 # 队列总量上限：标题级来源每半小时就能带回几十条，不设上限会越滚越大。
 _QUEUE_LIMIT = 300
 # 读过正文的记录保留半小时，够模型读完再决定发不发。
@@ -212,13 +215,19 @@ def _jitter_factor(seed: str) -> float:
     ratio = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
     return 1.0 - _JITTER + ratio * _JITTER * 2
 
+
+def _version_tuple(version: str) -> tuple[int, int, int]:
+    """把 "1.7.2" 解析成可比较的 (1, 7, 2)；解析不出来的按 (0, 0, 0) 处理。"""
+    numbers = [int(part) for part in re.findall(r"\d+", version or "")][:3]
+    return tuple(numbers + [0] * (3 - len(numbers)))  # type: ignore[return-value]
+
 _BODY_CHARS = 3000
 
 
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.7.2", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.7.3", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -287,9 +296,10 @@ class FeedConfig(PluginConfigBase):
         "label": "抓取间隔（秒）", "order": 0,
         "hint": "多久去各来源看一次新条目，默认 1800（30 分钟），最短 60。",
     })
-    sources: list[str] = Field(default_factory=lambda: list(ALL_SOURCES), json_schema_extra={
+    sources: list[str] = Field(default_factory=lambda: list(DEFAULT_SOURCES), json_schema_extra={
         "label": "资讯来源", "order": 1,
-        "hint": "默认全选。取消勾选的来源不再抓取，也不会出现在候选里；面板按来源多选。",
+        "hint": "默认开启 5 个能读到正文/摘要的来源：IT之家、少数派、B站热门、V2EX、知乎热榜。"
+                "微博热搜/头条热榜/抖音热点只有标题、广告和时政偏多，默认关闭，需要时在面板勾选。",
     })
 
 
@@ -363,10 +373,16 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
                 config["chat"] = clamped
         feeds = config.get("feeds")
         if isinstance(feeds, Mapping):
-            # 旧配置没有来源列表时按全选处理；已下架的来源（如百度）直接从配置里剔除。
-            selected = [name for name in (feeds.get("sources") or ALL_SOURCES) if name in ALL_SOURCES]
-            if selected != list(feeds.get("sources") or []):
-                config["feeds"] = {**feeds, "sources": selected or list(ALL_SOURCES)}
+            listed = feeds.get("sources")
+            # 旧配置没有来源列表时按新默认处理；已下架的来源（如百度）直接从配置里剔除。
+            selected = [name for name in (listed or DEFAULT_SOURCES) if name in ALL_SOURCES]
+            version = str((config.get("plugin") or {}).get("config_version") or "")
+            # 1.7.3 起默认改成 5 个可读来源：升级前「等于全选」的配置视为没动过，跟着收紧。
+            if listed and set(selected) == set(ALL_SOURCES) and _version_tuple(version) < (1, 7, 3):
+                selected = list(DEFAULT_SOURCES)
+                _LOG.info("1.7.3 起默认来源改为 5 个可读来源，已把全选配置收紧")
+            if selected != list(listed or []):
+                config["feeds"] = {**feeds, "sources": selected or list(DEFAULT_SOURCES)}
         normalized, changed = super().normalize_plugin_config(config)
         return normalized, changed or config != config_data
 
@@ -546,8 +562,8 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         """面板里勾选的来源；全不选或全是旧名字时退回全选。"""
         configured = getattr(self._plugin_config_instance, "feeds", None)
         names = getattr(configured, "sources", None) if configured is not None else None
-        selected = [name for name in (names or ALL_SOURCES) if name in ALL_SOURCES]
-        return tuple(dict.fromkeys(selected)) or ALL_SOURCES
+        selected = [name for name in (names or DEFAULT_SOURCES) if name in ALL_SOURCES]
+        return tuple(dict.fromkeys(selected)) or DEFAULT_SOURCES
 
     def _candidates(self, now: float, stream: str = "") -> list[dict]:
         """Return fresh articles that have not been pushed to this chat yet."""
