@@ -1,0 +1,116 @@
+"""多来源解析、链接规范化与配额分配：不联网，全部用内联夹具。"""
+from __future__ import annotations
+
+import unittest
+
+from tests import _support
+
+plugin = _support.plugin_module()
+hot = plugin.hot
+bilibili = plugin.bilibili
+
+
+class ResolveTests(unittest.TestCase):
+    def test_resolves_each_hot_source(self) -> None:
+        cases = {
+            "https://www.zhihu.com/question/123/answer/456": ("知乎热榜", "https://www.zhihu.com/question/123"),
+            "https://www.douyin.com/hot/42": ("抖音热点", "https://www.douyin.com/hot/42"),
+            "https://s.weibo.com/weibo?q=%23%E6%B5%8B%E8%AF%95%23": ("微博热搜", "https://s.weibo.com/weibo?q=%23%E6%B5%8B%E8%AF%95%23"),
+            "https://www.toutiao.com/trending/77/": ("头条热榜", "https://www.toutiao.com/trending/77/"),
+            "https://www.toutiao.com/article/88": ("头条热榜", "https://www.toutiao.com/article/88"),
+            "https://www.v2ex.com/t/99": ("V2EX", "https://www.v2ex.com/t/99"),
+            "https://m.baidu.com/s?word=x": ("百度热搜", "https://m.baidu.com/s?word=x"),
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(hot.resolve(raw), expected)
+
+    def test_rejects_foreign_or_short_links(self) -> None:
+        for raw in ("", "https://evil.example/hot/1", "https://www.douyin.com/", "https://www.zhihu.com/question/x"):
+            self.assertEqual(hot.resolve(raw), ("", ""))
+
+    def test_bilibili_resolve(self) -> None:
+        self.assertEqual(bilibili.resolve("https://www.bilibili.com/video/BV1xx411c7mD/?p=2"),
+                         "https://www.bilibili.com/video/BV1xx411c7mD")
+        self.assertEqual(bilibili.resolve("https://www.bilibili.com/video/av123"), "")
+
+    def test_resolve_article_covers_new_sources(self) -> None:
+        self.assertEqual(plugin.resolve_article("https://www.douyin.com/hot/42"),
+                         ("抖音热点", "https://www.douyin.com/hot/42"))
+        self.assertEqual(plugin.resolve_article("https://www.bilibili.com/video/BV1xx411c7mD"),
+                         ("B站热门", "https://www.bilibili.com/video/BV1xx411c7mD"))
+
+
+class ParseTests(unittest.TestCase):
+    now = 1_700_000_000.0
+
+    def test_zhihu(self) -> None:
+        rows = hot.HOT_SOURCES["知乎热榜"].parse(
+            {"data": [{"target": {"id": 123, "title": " 标题 ", "excerpt": "<b>摘要</b>"}}]}, self.now)
+        self.assertEqual((rows[0].source, rows[0].url, rows[0].excerpt), ("知乎热榜", "https://www.zhihu.com/question/123", "摘要"))
+
+    def test_douyin(self) -> None:
+        rows = hot.HOT_SOURCES["抖音热点"].parse(
+            {"data": {"word_list": [{"word": "热点", "hot_value": 999, "sentence_id": 5}]}}, self.now)
+        self.assertEqual((rows[0].title, rows[0].url, rows[0].excerpt), ("热点", "https://www.douyin.com/hot/5", "热度 999"))
+
+    def test_weibo_skips_ads(self) -> None:
+        rows = hot.HOT_SOURCES["微博热搜"].parse(
+            {"data": {"realtime": [{"word": "热点", "num": 3}, {"word": "广告", "num": 1, "is_ad": True}]}}, self.now)
+        self.assertEqual([row.title for row in rows], ["热点"])
+
+    def test_toutiao(self) -> None:
+        rows = hot.HOT_SOURCES["头条热榜"].parse(
+            {"data": [{"Title": "标题", "Url": "https://www.toutiao.com/trending/7/", "HotValue": 1}]}, self.now)
+        self.assertEqual(rows[0].url, "https://www.toutiao.com/trending/7/")
+
+    def test_v2ex_uses_topic_id(self) -> None:
+        rows = hot.HOT_SOURCES["V2EX"].parse(
+            [{"id": 9, "title": "标题", "created": self.now, "content_rendered": "<p>正文</p>",
+              "node": {"name": "tech"}}], self.now)
+        self.assertEqual((rows[0].url, rows[0].excerpt), ("https://www.v2ex.com/t/9", "tech · 正文"))
+
+    def test_baidu_nested_cards(self) -> None:
+        rows = hot.HOT_SOURCES["百度热搜"].parse(
+            {"data": {"cards": [{"content": [{"content": [{"word": "热词", "url": "https://m.baidu.com/s?word=热词"}]}]}]}},
+            self.now)
+        self.assertEqual(rows[0].title, "热词")
+
+    def test_empty_payload_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            hot.HOT_SOURCES["知乎热榜"].parse({"data": []}, self.now)
+
+
+class QuotaTests(unittest.TestCase):
+    def rows(self, source: str, count: int, start: float = 1_000.0) -> list[dict]:
+        return [{"source": source, "title": f"{source}-{index}", "url": f"u-{source}-{index}",
+                 "published": start - index, "excerpt": ""} for index in range(count)]
+
+    def test_every_source_gets_one_before_fill(self) -> None:
+        rows = self.rows("IT之家", 5) + self.rows("抖音热点", 5) + self.rows("V2EX", 5)
+        picked = plugin._quota_pick(rows, 6, 3, {"IT之家": 2, "V2EX": 2})
+        self.assertEqual({row["source"] for row in picked}, {"IT之家", "抖音热点", "V2EX"})
+        self.assertEqual(len(picked), 6)
+
+    def test_cap_and_total(self) -> None:
+        rows = self.rows("IT之家", 10) + self.rows("抖音热点", 10)
+        picked = plugin._quota_pick(rows, 12, 3, {"IT之家": 2})
+        counts = {source: sum(1 for row in picked if row["source"] == source) for source in ("IT之家", "抖音热点")}
+        self.assertEqual(len(picked), 6)
+        self.assertLessEqual(max(counts.values()), 3)
+
+    def test_dedupes_same_title(self) -> None:
+        rows = self.rows("微博热搜", 2) + self.rows("头条热榜", 2)
+        for index, row in enumerate(rows):
+            row["title"] = f"同一个事件{index // 2}"
+            row["published"] = 1_000.0 - index
+        picked = plugin._quota_pick(rows, 4, 3, {})
+        titles = [row["title"] for row in picked]
+        self.assertEqual(len(titles), len(set(titles)))
+
+    def test_empty_rows(self) -> None:
+        self.assertEqual(plugin._quota_pick([], 12, 3, {}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

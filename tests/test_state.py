@@ -247,13 +247,15 @@ class ReportTests(StateTestCase):
         self.assertIn("等待抓取", report)
 
     def test_report_groups_sources_and_marks_shared(self) -> None:
+        # _news_report 用的是真实时钟，夹具时间必须落在“昨天 00:00 起”的窗口里。
+        recent = time.time() - 60
         rows = [
-            article("https://www.ithome.com/1/035/338.htm", at(2026, 12, 2, 9)),
-            article("https://www.ithome.com/1/035/339.htm", at(2026, 12, 2, 10)),
-            article("https://sspai.com/post/119862", at(2026, 12, 2, 11), source="少数派", title="派"),
+            article("https://www.ithome.com/1/035/338.htm", recent),
+            article("https://www.ithome.com/1/035/339.htm", recent),
+            article("https://sspai.com/post/119862", recent, source="少数派", title="派"),
         ]
         self.plugin._state["articles"] = {row["url"]: row for row in rows}
-        self.plugin._mark_shared(rows[0]["url"], self.now)
+        self.plugin._mark_shared(rows[0]["url"], time.time())
         report = self.plugin._news_report()
         self.assertIn("共 3 条", report)
         self.assertIn("已发 1 条", report)
@@ -290,7 +292,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.6.3")
+        self.assertEqual(model.plugin.config_version, "1.7.0")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -332,9 +334,10 @@ class SharedScopeTests(StateTestCase):
         self.assertIn(url, self.plugin._shared_recent(self.now, "stream-b"))
 
     def test_report_counts_only_this_chat(self) -> None:
-        rows = [article("https://www.ithome.com/1/035/338.htm", at(2026, 12, 2, 9))]
+        now = time.time()
+        rows = [article("https://www.ithome.com/1/035/338.htm", now - 60)]
         self.plugin._state["articles"] = {row["url"]: row for row in rows}
-        self.plugin._mark_shared(rows[0]["url"], self.now, "stream-a")
+        self.plugin._mark_shared(rows[0]["url"], now, "stream-a")
         self.assertIn("已发 1 条", self.plugin._news_report("stream-a"))
         self.assertIn("已发 0 条", self.plugin._news_report("stream-b"))
 

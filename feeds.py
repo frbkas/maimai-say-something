@@ -17,6 +17,8 @@ FEEDS = {
     "IT之家": "https://www.ithome.com/rss/",
     "少数派": "https://sspai.com/feed",
 }
+# B 站不走 RSS，单列一个来源名，抓取和正文由 bilibili.py 负责。
+BILIBILI = "B站热门"
 MAX_AGE = 48 * 3600
 ZONE = ZoneInfo("Asia/Shanghai")
 
@@ -30,6 +32,8 @@ _PATHS = {
     "IT之家": ({"www.ithome.com", "ithome.com"}, re.compile(r"/\d+/\d+/\d+\.htm")),
     "少数派": ({"sspai.com", "www.sspai.com"}, re.compile(r"/post/\d+")),
 }
+_BILIBILI_HOSTS = frozenset({"www.bilibili.com", "bilibili.com", "m.bilibili.com"})
+_BILIBILI_PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10})(?:/.*)?")
 _BODY_TARGETS = {
     "IT之家": ("paragraph", ""),
     "少数派": ("", "article__main__content"),
@@ -65,7 +69,13 @@ def resolve_article(raw: str) -> tuple[str, str]:
         canonical = article_url(source, raw)
         if canonical:
             return source, canonical
-    return "", ""
+    # 非 RSS 来源（B 站、热门榜单）延迟导入，避免和 feeds 形成循环依赖。
+    from . import bilibili
+    canonical = bilibili.resolve(raw)
+    if canonical:
+        return BILIBILI, canonical
+    from .hot import resolve as resolve_hot
+    return resolve_hot(raw)
 
 
 class _BodyTextParser(HTMLParser):

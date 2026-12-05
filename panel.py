@@ -7,7 +7,11 @@ from typing import Any
 
 from maibot_sdk import API
 
+from .feeds import BILIBILI, FEEDS
+from .hot import HOT_SOURCES
+
 _PLATFORM_LABELS = {"qq": "QQ", "internal": "内部", "telegram": "TG", "discord": "DC", "wechat": "微信"}
+_ALL_SOURCES = (*FEEDS, BILIBILI, *HOT_SOURCES)
 
 
 class ReaderPanelMixin:
@@ -31,6 +35,9 @@ class ReaderPanelMixin:
         field["i18n"] = {"zh-CN": {f"choice:{key}": label for key, label in labels.items()}}
         if not self._chat_choices:
             field["hint"] = "暂未读取到已有会话，请稍后重新打开设置。"
+        # 资讯来源多选：默认全选，取消勾选即停抓这一路。
+        feeds = schema["sections"]["feeds"]["fields"]
+        feeds["sources"].update(type="array", ui_type="select", multiple=True, choices=list(_ALL_SOURCES))
         # 面板打开时把「下一次主动发言」写进开关的说明里，省得再翻日志。
         stamp = time.strftime("%H:%M")
         fields["enabled"]["hint"] = f"{self.next_run_text(time.time())}\n（{stamp} 算的，重开设置会刷新）"
