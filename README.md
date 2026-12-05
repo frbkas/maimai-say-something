@@ -74,7 +74,7 @@
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `plugin.enabled` | `true` | 总开关 |
-| `plugin.config_version` | `1.7.4` | 配置结构版本，升级用，勿回退 |
+| `plugin.config_version` | `1.7.5` | 配置结构版本，升级用，勿回退 |
 | `chat.allowed_streams` | `[]` | 适用会话；留空只抓不发 |
 | `chat.enabled` | `true` | 主动发言开关 |
 | `chat.idle_hours` | `2.0` | 静默多久后发言（0.5–24，面板可见） |

@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "id": "frbkas.say-something",
   "name": "麦叠没话找话",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "description": "群里要是安静久了，我就会自己去知乎、少数派等各处热榜转转，挑些合眼缘的新鲜事带上链接或摘要找大家随缘闲聊，不用登录也不用配置，装上勾选我就能自己跑起来。",
   "author": {
     "name": "frbkas",
