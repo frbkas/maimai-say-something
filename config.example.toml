@@ -3,15 +3,15 @@
 # 注意：本文件不入库，config.toml 已在 .gitignore 里。
 
 [plugin]
-# 总开关：关掉后既不抓取资讯，也不主动发言。
-enabled = true
-config_version = "1.7.5"
+# 总开关：关掉后既不抓取资讯，也不主动发言。默认关闭，安装后在面板打开或改成 true。
+enabled = false
+config_version = "1.7.6"
 
 [chat]
 # 允许主动开场的会话；留空表示只抓资讯、不主动说话。面板里多选即可，不用手填。
 allowed_streams = []
-# 主动发言开关；与 [plugin].enabled 同时为真才生效。
-enabled = true
+# 主动发言开关；默认关闭，与 [plugin].enabled 同时为真才生效。
+enabled = false
 # 会话安静多少小时之后才允许主动开口（0.5–24）。
 idle_hours = 2.0
 # 与 idle_hours 等价的秒数写法，保留给旧配置，面板不显示。
@@ -21,16 +21,15 @@ idle_seconds = 7200
 escalate = true
 # 后台检查间隔（秒），面板不显示。
 check_seconds = 300
-# 免打扰时段，本地时区；start 晚于 end 时按跨零点处理。
+# 免打扰时段，北京时间（Asia/Shanghai）；start 晚于 end 时按跨零点处理。
 quiet_start = "01:00"
 quiet_end = "08:00"
 # 交给规划器的开口要求，可以按你自己的 bot 性格改写。
 # 候选只给「编号｜来源｜标题」，链接不在上下文里：读正文和分享都按编号来。
-intent = "这个会话已经安静了一阵。结合关系和最近聊过的事，想开口就自然搭一句，没什么想说就等待。资讯只在跟当下有关系或你真想聊时选一条：先用 say_something_read_article 按编号读正文，确定要分享再用 say_something_share 按编号发出去，最后用 reply 说一句你自己的吐槽，别重复标题，也别自己拼链接。"
+intent = "这个会话已经安静了一阵。想开口就自然搭一句，用你自己的短句，别复述对方或历史里的原话，也别把候选一条条罗列出来。看到有意思的，先用 say_something_read_article 按编号读正文，觉得值得分享就调用 say_something_share 把原文链接发出去，紧接着再调用 reply 用平时聊天的口吻随口接一句（别复述标题，也别再发链接，说完结束本轮）。上一轮刚聊过同类话题或没什么想说就调用无参数的 wait 静默结束。"
 
 [feeds]
 # 订阅抓取间隔（秒），默认半小时。
 poll_seconds = 1800
-# 启用的资讯来源。默认开启 5 个读得到正文/摘要的来源；微博热搜/头条热榜/抖音热点
-# 只有标题、广告和时政偏多，默认关闭，面板里可以随时勾回来。
-sources = ["IT之家", "少数派", "B站热门", "V2EX", "知乎热榜"]
+# 启用的资讯来源。4 个免登录直达来源默认全开。
+sources = ["B站热门", "B站全站榜", "爱范儿", "IT之家"]

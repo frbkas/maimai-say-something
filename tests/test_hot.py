@@ -1,7 +1,10 @@
-"""多来源解析、链接规范化与配额分配：不联网，全部用内联夹具。"""
+"""多来源解析、链接规范化与回复拼接测试：不联网，全部用内联夹具。"""
 from __future__ import annotations
 
+import asyncio
+import json
 import unittest
+import zlib
 
 from tests import _support
 
@@ -11,98 +14,15 @@ bilibili = plugin.bilibili
 
 
 class ResolveTests(unittest.TestCase):
-    def test_resolves_each_hot_source(self) -> None:
-        cases = {
-            "https://www.zhihu.com/question/123/answer/456": ("知乎热榜", "https://www.zhihu.com/question/123"),
-            "https://www.douyin.com/hot/42": ("抖音热点", "https://www.douyin.com/hot/42"),
-            "https://s.weibo.com/weibo?q=%23%E6%B5%8B%E8%AF%95%23": ("微博热搜", "https://s.weibo.com/weibo?q=%23%E6%B5%8B%E8%AF%95%23"),
-            "https://www.toutiao.com/trending/77/": ("头条热榜", "https://www.toutiao.com/trending/77/"),
-            "https://www.toutiao.com/article/88": ("头条热榜", "https://www.toutiao.com/article/88"),
-            "https://www.v2ex.com/t/99": ("V2EX", "https://www.v2ex.com/t/99"),
-        }
-        for raw, expected in cases.items():
-            with self.subTest(raw=raw):
-                self.assertEqual(hot.resolve(raw), expected)
-
-    def test_rejects_foreign_or_short_links(self) -> None:
-        for raw in ("", "https://evil.example/hot/1", "https://www.douyin.com/", "https://www.zhihu.com/question/x"):
+    def test_hot_sources_removed_and_rejects_v2ex(self) -> None:
+        self.assertEqual(hot.HOT_SOURCES, {})
+        for raw in ("", "https://evil.example/hot/1", "https://www.zhihu.com/question/123", "https://www.v2ex.com/t/99"):
             self.assertEqual(hot.resolve(raw), ("", ""))
 
     def test_bilibili_resolve(self) -> None:
         self.assertEqual(bilibili.resolve("https://www.bilibili.com/video/BV1xx411c7mD/?p=2"),
                          "https://www.bilibili.com/video/BV1xx411c7mD")
         self.assertEqual(bilibili.resolve("https://www.bilibili.com/video/av123"), "")
-
-    def test_resolve_covers_new_sources(self) -> None:
-        self.assertEqual(hot.resolve("https://www.douyin.com/hot/42"),
-                         ("抖音热点", "https://www.douyin.com/hot/42"))
-        self.assertEqual(bilibili.resolve("https://www.bilibili.com/video/BV1xx411c7mD"),
-                         "https://www.bilibili.com/video/BV1xx411c7mD")
-
-
-class ParseTests(unittest.TestCase):
-    now = 1_700_000_000.0
-
-    def test_zhihu(self) -> None:
-        rows = hot.HOT_SOURCES["知乎热榜"].parse(
-            {"data": [{"target": {"id": 123, "title": " 标题 ", "excerpt": "<b>摘要</b>"}}]}, self.now)
-        self.assertEqual((rows[0].source, rows[0].url, rows[0].excerpt), ("知乎热榜", "https://www.zhihu.com/question/123", "摘要"))
-
-    def test_douyin(self) -> None:
-        rows = hot.HOT_SOURCES["抖音热点"].parse(
-            {"data": {"word_list": [{"word": "热点", "hot_value": 999, "sentence_id": 5}]}}, self.now)
-        self.assertEqual((rows[0].title, rows[0].url, rows[0].excerpt), ("热点", "https://www.douyin.com/hot/5", "热度 999"))
-
-    def test_weibo_skips_ads(self) -> None:
-        rows = hot.HOT_SOURCES["微博热搜"].parse(
-            {"data": {"realtime": [{"word": "热点", "num": 3}, {"word": "广告", "num": 1, "is_ad": True}]}}, self.now)
-        self.assertEqual([row.title for row in rows], ["热点"])
-
-    def test_toutiao(self) -> None:
-        rows = hot.HOT_SOURCES["头条热榜"].parse(
-            {"data": [{"Title": "标题", "Url": "https://www.toutiao.com/trending/7/", "HotValue": 1}]}, self.now)
-        self.assertEqual(rows[0].url, "https://www.toutiao.com/trending/7/")
-
-    def test_v2ex_uses_topic_id(self) -> None:
-        rows = hot.HOT_SOURCES["V2EX"].parse(
-            [{"id": 9, "title": "标题", "created": self.now, "content_rendered": "<p>正文</p>",
-              "node": {"name": "tech"}}], self.now)
-        self.assertEqual((rows[0].url, rows[0].excerpt), ("https://www.v2ex.com/t/9", "tech · 正文"))
-
-    def test_empty_payload_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            hot.HOT_SOURCES["知乎热榜"].parse({"data": []}, self.now)
-
-
-class QuotaTests(unittest.TestCase):
-    def rows(self, source: str, count: int, start: float = 1_000.0) -> list[dict]:
-        return [{"source": source, "title": f"{source}-{index}", "url": f"u-{source}-{index}",
-                 "published": start - index, "excerpt": ""} for index in range(count)]
-
-    def test_every_source_gets_one_before_fill(self) -> None:
-        rows = self.rows("IT之家", 5) + self.rows("抖音热点", 5) + self.rows("V2EX", 5)
-        picked = plugin._quota_pick(rows, 6, 3, {"IT之家": 2, "V2EX": 2})
-        self.assertEqual({row["source"] for row in picked}, {"IT之家", "抖音热点", "V2EX"})
-        self.assertEqual(len(picked), 6)
-
-    def test_cap_and_total(self) -> None:
-        rows = self.rows("IT之家", 10) + self.rows("抖音热点", 10)
-        picked = plugin._quota_pick(rows, 12, 3, {"IT之家": 2})
-        counts = {source: sum(1 for row in picked if row["source"] == source) for source in ("IT之家", "抖音热点")}
-        self.assertEqual(len(picked), 6)
-        self.assertLessEqual(max(counts.values()), 3)
-
-    def test_dedupes_same_title(self) -> None:
-        rows = self.rows("微博热搜", 2) + self.rows("头条热榜", 2)
-        for index, row in enumerate(rows):
-            row["title"] = f"同一个事件{index // 2}"
-            row["published"] = 1_000.0 - index
-        picked = plugin._quota_pick(rows, 4, 3, {})
-        titles = [row["title"] for row in picked]
-        self.assertEqual(len(titles), len(set(titles)))
-
-    def test_empty_rows(self) -> None:
-        self.assertEqual(plugin._quota_pick([], 12, 3, {}), [])
 
 
 class TitleFlowTests(unittest.TestCase):
@@ -114,50 +34,158 @@ class TitleFlowTests(unittest.TestCase):
         self.assertEqual(len(first), 8)
         self.assertNotEqual(first, plugin._article_id("https://www.ithome.com/1/035/002.htm"))
 
-    def test_share_text_inlines_unopenable_sources(self) -> None:
-        text = plugin._share_text("知乎热榜", "标题", "摘要", "https://www.zhihu.com/question/1", "吐槽")
-        self.assertIn("吐槽", text)
-        self.assertIn("【知乎热榜】标题", text)
-        self.assertNotIn("https://", text)
-
-    def test_share_text_keeps_link_for_openable_sources(self) -> None:
-        self.assertEqual(
-            plugin._share_text("IT之家", "标题", "", "https://www.ithome.com/1/035/001.htm", "吐槽"),
-            "吐槽\nhttps://www.ithome.com/1/035/001.htm")
+    def test_title_for_prompt_clips_long_titles(self) -> None:
+        short = plugin._title_for_prompt("  普通   标题 ")
+        self.assertEqual(short, "普通 标题")
+        clipped = plugin._title_for_prompt("长" * 100)
+        self.assertEqual(len(clipped), plugin._PROMPT_TITLE_CHARS + 1)
+        self.assertTrue(clipped.endswith("…"))
 
 
 class SourceTestTextTests(unittest.TestCase):
     def test_keeps_title_and_real_link(self) -> None:
-        text = plugin._source_test_text("微博热搜", {"title": "测试标题", "url": "https://s.weibo.com/weibo?q=x"})
-        self.assertEqual(text, "【来源测试·微博热搜】测试标题\nhttps://s.weibo.com/weibo?q=x")
+        text = plugin._source_test_text("爱范儿", {"title": "测试标题", "url": "https://www.ifanr.com/1698533"})
+        self.assertEqual(text, "【来源测试·爱范儿】测试标题\nhttps://www.ifanr.com/1698533")
 
     def test_truncates_long_title(self) -> None:
-        text = plugin._source_test_text("知乎热榜", {"title": "长" * 200, "url": "https://www.zhihu.com/question/1"})
+        text = plugin._source_test_text("IT之家", {"title": "长" * 200, "url": "https://www.ithome.com/1/035/001.htm"})
         title = text.split("\n", 1)[0]
-        self.assertLessEqual(len(title), len("【来源测试·知乎热榜】") + 80)
+        self.assertLessEqual(len(title), len("【来源测试·IT之家】") + 80)
 
     def test_missing_fields_do_not_crash(self) -> None:
-        self.assertEqual(plugin._source_test_text("V2EX", {}), "【来源测试·V2EX】\n")
+        self.assertEqual(plugin._source_test_text("B站全站榜", {}), "【来源测试·B站全站榜】\n")
 
 
-class ZhihuMirrorTests(unittest.TestCase):
-    def test_parses_tophub_rows(self) -> None:
-        markup = (
-            '<td class="al"><div><a href="https://www.zhihu.com/question/1" target="_blank">'
-            '如何看待 &quot;小林制药&quot; 事件？</a></div></td>'
-            '<td class="al"><div><a href="https://www.zhihu.com/question/2">第二<b>题</b></a></div></td>'
-        )
-        rows = hot._parse_zhihu_tophub(markup, 1.0)
-        self.assertEqual(
-            [(row.title, row.url) for row in rows],
-            [('如何看待 "小林制药" 事件？', "https://www.zhihu.com/question/1"),
-             ("第二 题", "https://www.zhihu.com/question/2")],
-        )
-
-    def test_empty_markup_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            hot._parse_zhihu_tophub("<html></html>", 1.0)
+class SourceAliasTests(unittest.TestCase):
+    def test_match_source_name_resolves_aliases_and_rejects_unknown(self) -> None:
+        self.assertEqual(plugin._match_source_name("b站"), "B站热门")
+        self.assertEqual(plugin._match_source_name("全站榜"), "B站全站榜")
+        self.assertEqual(plugin._match_source_name("IT之家"), "IT之家")
+        self.assertEqual(plugin._match_source_name("ithome"), "IT之家")
+        self.assertEqual(plugin._match_source_name("ifanr"), "爱范儿")
+        for removed in ("gcores", "小众", "中新网", "奇客", "v2ex", "知乎", "不存在的站"):
+            self.assertEqual(plugin._match_source_name(removed), "")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class _FakeHeaders:
+    def __init__(self, cookies: list[str] | None = None) -> None:
+        self._cookies = cookies or []
+
+    def getall(self, name: str, default: list[str] | None = None) -> list[str]:
+        return list(self._cookies) if name.lower() == "set-cookie" else list(default or [])
+
+
+class _FakeContent:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    async def iter_chunked(self, size: int):
+        for offset in range(0, len(self._body), size):
+            yield self._body[offset : offset + size]
+
+
+class _FakeResponse:
+    def __init__(self, status: int = 200, body: bytes = b"", cookies: list[str] | None = None) -> None:
+        self.status = status
+        self._body = body
+        self.content = _FakeContent(body)
+        self.headers = _FakeHeaders(cookies)
+
+    async def __aenter__(self) -> _FakeResponse:
+        return self
+
+    async def __aexit__(self, *args) -> bool:
+        return False
+
+
+class _FakeSession:
+    def __init__(self, handler) -> None:
+        self._handler = handler
+
+    def get(self, url: str, **kwargs):
+        result = self._handler(url, kwargs)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+def _raw_deflate(text: str) -> bytes:
+    compressor = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
+    return compressor.compress(text.encode("utf-8")) + compressor.flush()
+
+
+class BilibiliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        bilibili._buvid = None
+
+    def tearDown(self) -> None:
+        bilibili._buvid = None
+
+    def test_read_parses_list_tags_and_danmaku(self) -> None:
+        def handle(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            if "web-interface/view" in url:
+                return _FakeResponse(200, json.dumps({"code": 0, "data": {"desc": "简介内容", "cid": 123}}).encode())
+            if "tag/archive/tags" in url:
+                return _FakeResponse(200, json.dumps({
+                    "code": 0,
+                    "data": [{"tag_name": "科技"}, {"tag_name": "评测"}],
+                }).encode())
+            if "comment.bilibili.com/123.xml" in url:
+                return _FakeResponse(200, _raw_deflate('<i><d p="0">太强了</d></i>'))
+            raise AssertionError(f"unexpected url: {url}")
+
+        body = asyncio.run(bilibili.read(_FakeSession(handle), "https://www.bilibili.com/video/BV1xx411c7mD", {}))
+        self.assertIn("简介内容", body)
+        self.assertIn("标签：科技、评测", body)
+        self.assertIn("弹幕节选：太强了", body)
+
+    def test_read_survives_danmaku_timeout(self) -> None:
+        def handle(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            if "web-interface/view" in url:
+                return _FakeResponse(200, json.dumps({"code": 0, "data": {"desc": "视频简介", "cid": 456}}).encode())
+            if "tag/archive/tags" in url:
+                return _FakeResponse(200, json.dumps({"code": 0, "data": [{"tag_name": "科技"}]}).encode())
+            if "comment.bilibili.com/456.xml" in url:
+                raise TimeoutError("danmaku timeout")
+            raise AssertionError(f"unexpected url: {url}")
+
+        body = asyncio.run(bilibili.read(_FakeSession(handle), "https://www.bilibili.com/video/BV1xx411c7mD", {}))
+        self.assertIn("视频简介", body)
+        self.assertIn("标签：科技", body)
+
+    def test_fetch_hot_assigns_descending_published(self) -> None:
+        def handle(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            return _FakeResponse(200, json.dumps({
+                "code": 0,
+                "data": {"list": [
+                    {"bvid": "BV1xx411c7mD", "title": "第一条", "owner": {"name": "up1"}, "stat": {"view": 100}},
+                    {"bvid": "BV1xx411c7mE", "title": "第二条", "owner": {"name": "up2"}, "stat": {"view": 50}},
+                ]},
+            }).encode())
+
+        rows = asyncio.run(bilibili.fetch_hot(_FakeSession(handle), 1_700_000_000.0))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0].published, 1_700_000_000.0)
+        self.assertGreater(rows[0].published, rows[1].published)
+
+    def test_fetch_rank_caps_at_20_and_assigns_source(self) -> None:
+        items = [
+            {"bvid": f"BV1xx411c{idx:03d}", "title": f"榜{idx}", "owner": {"name": "up"}, "stat": {"view": 100}}
+            for idx in range(30)
+        ]
+
+        def handle(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            self.assertEqual(url, bilibili._RANK)
+            return _FakeResponse(200, json.dumps({"code": 0, "data": {"list": items}}).encode())
+
+        rows = asyncio.run(bilibili.fetch(_FakeSession(handle), bilibili.RANK, 1_700_000_000.0))
+        self.assertEqual(len(rows), 20)
+        self.assertTrue(all(row.source == bilibili.RANK for row in rows))

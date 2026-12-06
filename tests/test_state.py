@@ -1,12 +1,17 @@
 """插件状态与配置迁移测试：不联网、不依赖运行中的 MaiBot。"""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import re
 import tempfile
 import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 from tests import _support
@@ -20,7 +25,7 @@ def at(year: int, month: int, day: int, hour: int = 12, minute: int = 0) -> floa
     return datetime(year, month, day, hour, minute, tzinfo=ZONE).timestamp()
 
 
-def article(url: str, published: float, source: str = "IT之家", title: str = "标题") -> dict:
+def article(url: str, published: float, source: str = "爱范儿", title: str = "标题") -> dict:
     return {"source": source, "title": title, "url": url, "published": published, "excerpt": ""}
 
 
@@ -100,20 +105,6 @@ class CandidateTests(StateTestCase):
         self.plugin._state["articles"] = {row["url"]: row}
         self.plugin._mark_shared(row["url"], at(2026, 12, 2, 23, 30))
         self.assertEqual(self.plugin._candidates(at(2026, 12, 3, 0, 5)), [])
-
-
-class CommandCooldownTests(StateTestCase):
-    def test_first_use_is_immediate(self) -> None:
-        self.assertEqual(self.plugin._command_wait("stream-a"), 0.0)
-
-    def test_second_use_within_a_minute_waits(self) -> None:
-        self.plugin._command_at["stream-a"] = time.time()
-        self.assertGreater(self.plugin._command_wait("stream-a"), 0.0)
-        self.assertLessEqual(self.plugin._command_wait("stream-a"), 60.0)
-
-    def test_cooldown_is_per_stream(self) -> None:
-        self.plugin._command_at["stream-a"] = time.time()
-        self.assertEqual(self.plugin._command_wait("stream-b"), 0.0)
 
 
 class PendingTaskTests(StateTestCase):
@@ -221,19 +212,18 @@ class ScheduleTextTests(StateTestCase):
 
     def test_short_label_is_used(self) -> None:
         self.settings()
-        self.plugin._chat_short = {"stream-a": "某（私聊）"}
+        self.plugin._chat_choices = {"stream-a": "某（私聊）"}
         text = self.plugin.next_run_text(self.now)
         self.assertIn("某（私聊） →", text)
 
     def test_overlong_label_is_cut(self) -> None:
         self.settings()
-        self.plugin._chat_short = {"stream-a": "很长的会话名字" * 4}
+        self.plugin._chat_choices = {"stream-a": "很长的会话名字" * 4}
         text = self.plugin.next_run_text(self.now)
         self.assertIn("…", text)
 
     def test_unknown_stream_falls_back_to_id_tail(self) -> None:
         self.settings()
-        self.plugin._chat_short = {}
         self.plugin._chat_choices = {}
         text = self.plugin.next_run_text(self.now)
         self.assertIn("会话 ream-a", text)
@@ -250,20 +240,36 @@ class ReportTests(StateTestCase):
         # _news_report 用的是真实时钟，夹具时间必须落在“昨天 00:00 起”的窗口里。
         recent = time.time() - 60
         rows = [
-            article("https://www.ithome.com/1/035/338.htm", recent),
-            article("https://www.ithome.com/1/035/339.htm", recent),
-            article("https://sspai.com/post/119862", recent, source="少数派", title="派"),
+            article("https://www.ifanr.com/1698533", recent),
+            article("https://www.ifanr.com/1698534", recent),
+            article("https://www.ithome.com/1/035/338.htm", recent, source="IT之家", title="IT"),
         ]
         self.plugin._state["articles"] = {row["url"]: row for row in rows}
         self.plugin._mark_shared(rows[0]["url"], time.time())
         report = self.plugin._news_report()
         self.assertIn("共 3 条", report)
         self.assertIn("已发 1 条", report)
+        self.assertIn("—— 爱范儿 ——", report)
         self.assertIn("—— IT之家 ——", report)
-        self.assertIn("—— 少数派 ——", report)
         self.assertEqual(report.count("（已发）"), 1)
         # 已发条目仍留在清单里，只是带标记。
         self.assertIn(rows[0]["url"], report)
+
+    def test_report_counts_only_enabled_sources(self) -> None:
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "feeds": {"sources": ["爱范儿"]},
+        })
+        recent = time.time() - 60
+        rows = [
+            article("https://www.ifanr.com/1698533", recent),
+            article("https://www.ithome.com/1/035/338.htm", recent, source="IT之家", title="IT快讯"),
+        ]
+        self.plugin._state["articles"] = {row["url"]: row for row in rows}
+        self.plugin._mark_shared(rows[1]["url"], time.time(), "stream-a")
+        report = self.plugin._news_report("stream-a")
+        self.assertIn("共 1 条 · 已发 0 条", report)
+        self.assertNotIn("IT之家", report)
 
 
 class ConfigMigrationTests(StateTestCase):
@@ -288,11 +294,61 @@ class ConfigMigrationTests(StateTestCase):
         config, _ = self.plugin.normalize_plugin_config(original)
         self.assertEqual(config["chat"]["allowed_streams"], ["a", "b"])
 
+    def test_none_config_populates_defaults_and_is_idempotent(self) -> None:
+        normalized, changed = self.plugin.normalize_plugin_config(None)
+        self.assertTrue(changed)
+        again, changed_again = self.plugin.normalize_plugin_config(MappingProxyType(normalized))
+        self.assertFalse(changed_again)
+        self.assertEqual(again, normalized)
+
+    def test_legacy_default_intents_are_migrated_while_custom_intent_survives(self) -> None:
+        old_14 = (
+            "这个会话已经安静了一阵。结合关系和最近聊过的事，想开口就自然搭一句，没什么想说就等待。"
+            "资讯只在跟当下有关系或你真想聊时选一条，先读正文，确定要分享就先调用 say_something_share 把链接发出去，"
+            "然后再用 reply 说一句你自己的吐槽，别重复标题也别再发链接。"
+        )
+        old_175 = (
+            "这个会话已经安静了一阵。想开口就自然搭一句，用你自己的短句，别复述对方或历史里的原话，"
+            "也别把候选一条条罗列出来。看到有意思的，先用 say_something_read_article 按编号读正文，"
+            "觉得值得就调 say_something_share，把编号和 1～2 句短评（50 字以内，必须自然带出事件或对象名字，"
+            "让群友不点链接也能看懂你在吐槽啥，别写新闻摘要）填进 comment 发出去，"
+            "插件只会在下面补一行链接；发完后直接调用无参数的 wait 结束本轮，别再调用 reply 或其他发言工具。"
+            "上一轮刚聊过同类话题或没什么想说就调用无参数的 wait 静默结束。"
+        )
+        for old_intent in (old_14, old_175):
+            config, changed = self.plugin.normalize_plugin_config(
+                with_plugin({"allowed_streams": ["stream-a"], "intent": old_intent}),
+            )
+            self.assertTrue(changed)
+            self.assertEqual(config["chat"]["intent"], plugin_module.DEFAULT_INTENT)
+
+        base, _ = self.plugin.normalize_plugin_config(None)
+        base["chat"]["intent"] = "我自定义的一句话"
+        custom_cfg, custom_changed = self.plugin.normalize_plugin_config(base)
+        self.assertEqual(custom_cfg["chat"]["intent"], "我自定义的一句话")
+        self.assertFalse(custom_changed)
+
+    def test_legacy_default_sources_are_migrated_while_custom_sources_survive(self) -> None:
+        base, _ = self.plugin.normalize_plugin_config(None)
+        for old_sources in (
+            ["IT之家", "少数派", "B站热门", "V2EX", "知乎热榜"],
+            ["IT之家", "少数派", "爱范儿", "小众软件", "机核", "B站热门", "V2EX"],
+            ["B站热门", "B站全站榜", "机核", "爱范儿", "中新网生活"],
+        ):
+            migrated, changed = self.plugin.normalize_plugin_config({**base, "feeds": {**base["feeds"], "sources": old_sources}})
+            self.assertTrue(changed)
+            self.assertEqual(migrated["feeds"]["sources"], list(plugin_module.DEFAULT_SOURCES))
+
+        custom = {**base, "feeds": {**base["feeds"], "sources": ["IT之家", "爱范儿"]}}
+        kept, kept_changed = self.plugin.normalize_plugin_config(custom)
+        self.assertFalse(kept_changed)
+        self.assertEqual(kept["feeds"]["sources"], ["IT之家", "爱范儿"])
+
 
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.7.5")
+        self.assertEqual(model.plugin.config_version, "1.7.6")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -335,7 +391,7 @@ class SharedScopeTests(StateTestCase):
 
     def test_report_counts_only_this_chat(self) -> None:
         now = time.time()
-        rows = [article("https://www.ithome.com/1/035/338.htm", now - 60)]
+        rows = [article("https://www.ifanr.com/1698533", now - 60)]
         self.plugin._state["articles"] = {row["url"]: row for row in rows}
         self.plugin._mark_shared(rows[0]["url"], now, "stream-a")
         self.assertIn("已发 1 条", self.plugin._news_report("stream-a"))
@@ -389,10 +445,10 @@ class PromptCandidateTests(StateTestCase):
         super().setUp()
         rows = []
         for index in range(12):
-            rows.append(article(f"https://www.ithome.com/1/035/{index:03d}.htm", self.now - index * 60))
+            rows.append(article(f"https://www.ifanr.com/{1698000 + index}", self.now - index * 60))
         for index in range(6):
-            rows.append(article(f"https://sspai.com/post/{index}", self.now - index * 60,
-                                source="少数派", title="派"))
+            rows.append(article(f"https://www.ithome.com/1/035/{index:03d}.htm", self.now - index * 60,
+                                source="IT之家", title="IT"))
         self.plugin._state["articles"] = {row["url"]: row for row in rows}
 
     def test_candidates_are_plain_numbered_titles(self) -> None:
@@ -416,6 +472,80 @@ class PromptCandidateTests(StateTestCase):
         self.plugin._mark_shared(row["url"], self.now, "stream-a")
         again = [line.split("｜")[0] for line in self.plugin._prompt_candidates(self.now, "stream-a")]
         self.assertNotIn(code, again)
+
+    def test_cross_source_same_title_is_deduped_while_same_source_kept(self) -> None:
+        rows = [
+            article("https://www.ifanr.com/1698701", self.now + 10, source="爱范儿", title="开源模型发布新版本"),
+            article("https://www.ithome.com/1/035/701.htm", self.now + 5, source="IT之家", title="开源模型发布新版本"),
+            article("https://www.ifanr.com/1698702", self.now + 1, source="爱范儿", title="开源模型发布新版本"),
+        ]
+        self.plugin._state["articles"] = {row["url"]: row for row in rows}
+        codes = [line.split("｜")[0] for line in self.plugin._prompt_candidates(self.now, "stream-a")]
+        self.assertIn(plugin_module._article_id(rows[0]["url"]), codes)
+        self.assertNotIn(plugin_module._article_id(rows[1]["url"]), codes)
+        self.assertIn(plugin_module._article_id(rows[2]["url"]), codes)
+
+    def test_prompt_candidates_round_robin_caps_per_source_and_total_at_80(self) -> None:
+        rows: list[dict] = []
+        for index in range(100):
+            rows.append(article(f"https://www.ifanr.com/{1698000 + index}", self.now - index, source="爱范儿", title=f"爱{index}"))
+            rows.append(article(f"https://www.bilibili.com/video/BV1xx411c7{index:02d}", self.now - index, source="B站热门", title=f"B{index}"))
+        for index in range(2):
+            rows.append(article(f"https://www.ithome.com/1/035/{800 + index:03d}.htm", self.now - 500 - index, source="IT之家", title=f"IT{index}"))
+        for index in range(5):
+            rows.append(article(f"https://www.bilibili.com/video/BV1yy411c7{index:02d}", self.now - 500 - index, source="B站全站榜", title=f"榜{index}"))
+        self.plugin._state["articles"] = {row["url"]: row for row in rows}
+        lines = self.plugin._prompt_candidates(self.now, "stream-a")
+        counts = {"爱范儿": 0, "B站热门": 0, "IT之家": 0, "B站全站榜": 0}
+        for line in lines:
+            counts[line.split("｜")[1]] += 1
+        self.assertEqual(counts["IT之家"], 2)
+        self.assertEqual(counts["B站全站榜"], 5)
+        self.assertEqual(counts["爱范儿"], plugin_module._PER_SOURCE_PROMPT_LIMIT)
+        self.assertEqual(counts["B站热门"], plugin_module._PER_SOURCE_PROMPT_LIMIT)
+        self.assertEqual(len(lines), 47)
+
+        full_rows: list[dict] = []
+        for index in range(30):
+            full_rows.append(article(f"https://www.ifanr.com/{1699000 + index}", self.now - index, source="爱范儿", title=f"爱满{index}"))
+            full_rows.append(article(f"https://www.ithome.com/1/036/{100 + index:03d}.htm", self.now - index, source="IT之家", title=f"IT满{index}"))
+            full_rows.append(article(f"https://www.bilibili.com/video/BV1aa411c7{index:02d}", self.now - index, source="B站热门", title=f"热满{index}"))
+            full_rows.append(article(f"https://www.bilibili.com/video/BV1bb411c7{index:02d}", self.now - index, source="B站全站榜", title=f"榜满{index}"))
+        self.plugin._state["articles"] = {row["url"]: row for row in full_rows}
+        full_lines = self.plugin._prompt_candidates(self.now, "stream-a")
+        self.assertEqual(len(full_lines), plugin_module._PROMPT_CANDIDATE_LIMIT)
+        full_counts = {"爱范儿": 0, "B站热门": 0, "IT之家": 0, "B站全站榜": 0}
+        for line in full_lines:
+            full_counts[line.split("｜")[1]] += 1
+        self.assertEqual(full_counts, {src: 20 for src in full_counts})
+
+    def test_single_source_prompt_candidates_caps_at_20_and_prefers_ranked(self) -> None:
+        rows = [
+            article("https://www.ithome.com/1/036/001.htm", self.now - 3600, source="IT之家", title="日榜第一") | {"rank": 1},
+            article("https://www.ithome.com/1/036/002.htm", self.now - 3500, source="IT之家", title="日榜第二") | {"rank": 2},
+        ]
+        for index in range(25):
+            rows.append(article(f"https://www.ithome.com/1/036/{100 + index:03d}.htm", self.now - index, source="IT之家", title=f"快讯{index}"))
+        self.plugin._state["articles"] = {row["url"]: row for row in rows}
+        lines = self.plugin._prompt_candidates(self.now, "stream-a", source="IT之家")
+        self.assertEqual(len(lines), 20)
+        self.assertTrue(lines[0].endswith("｜日榜第一"))
+        self.assertTrue(lines[1].endswith("｜日榜第二"))
+
+    def test_read_state_prunes_ithome_ad_titles(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        ad_row = article("https://www.ithome.com/1/037/712.htm", self.now, source="IT之家",
+                         title="16+512G 7999 → 3899 元：华为 Pura 80 Pro+ 新低")
+        good_row = article("https://www.ithome.com/1/037/596.htm", self.now, source="IT之家",
+                           title="因收到合规通知，“B 站空降助手”宣布下架")
+        self.path.write_text(json.dumps({
+            "articles": {ad_row["url"]: ad_row, good_row["url"]: good_row},
+            "settings": {"state_version": plugin_module._STATE_VERSION},
+        }, ensure_ascii=False), encoding="utf-8")
+        reloaded = plugin_module.IdleReaderPlugin(state_path=self.path)
+        reloaded._read_state()
+        self.assertNotIn(ad_row["url"], reloaded._state["articles"])
+        self.assertIn(good_row["url"], reloaded._state["articles"])
 
 
 class StateUpgradeTests(StateTestCase):
@@ -463,6 +593,33 @@ class StateUpgradeTests(StateTestCase):
         plugin = plugin_module.IdleReaderPlugin(state_path=self.path)
         plugin._read_state()
         self.assertEqual(plugin._hold_until(), self.now + 7200)
+
+    def test_removed_sources_are_pruned_on_read_state(self) -> None:
+        state = {
+            "settings": {"state_version": plugin_module._STATE_VERSION},
+            "articles": {
+                "https://www.ifanr.com/1698533": article("https://www.ifanr.com/1698533", self.now),
+                "https://www.ithome.com/1/035/338.htm": article("https://www.ithome.com/1/035/338.htm", self.now, source="IT之家", title="IT"),
+                "https://www.zhihu.com/question/42": article("https://www.zhihu.com/question/42", self.now, source="知乎热榜", title="旧知乎"),
+                "https://www.v2ex.com/t/99": article("https://www.v2ex.com/t/99", self.now, source="V2EX", title="旧V2EX"),
+                "https://www.gcores.com/articles/223186": article("https://www.gcores.com/articles/223186", self.now, source="机核", title="旧机核"),
+                "https://www.solidot.org/story?sid=86091": article("https://www.solidot.org/story?sid=86091", self.now, source="Solidot", title="旧Solidot"),
+            },
+        }
+        self.path.write_text(json.dumps(state), encoding="utf-8")
+        plugin = plugin_module.IdleReaderPlugin(state_path=self.path)
+        plugin._read_state()
+        self.assertIn("https://www.ifanr.com/1698533", plugin._state["articles"])
+        self.assertIn("https://www.ithome.com/1/035/338.htm", plugin._state["articles"])
+        for removed in (
+            "https://www.zhihu.com/question/42",
+            "https://www.v2ex.com/t/99",
+            "https://www.gcores.com/articles/223186",
+            "https://www.solidot.org/story?sid=86091",
+        ):
+            self.assertNotIn(removed, plugin._state["articles"])
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertNotIn("https://www.zhihu.com/question/42", saved["articles"])
 
 
 class ConfigClampTests(StateTestCase):
@@ -585,11 +742,327 @@ class PlannerTrimTests(StateTestCase):
         self.assertIsNone(asyncio.run(self.plugin.keep_latest_proactive(items=items)))
 
     def test_other_kwargs_are_echoed_back(self) -> None:
-        import asyncio
         items = [self._item("一"), self._item("二")]
         result = asyncio.run(self.plugin.keep_latest_proactive(items=items, session_id="stream-a"))
         self.assertEqual(result["modified_kwargs"]["session_id"], "stream-a")
         self.assertEqual(len(result["modified_kwargs"]["items"]), 1)
+
+    def test_proactive_marker_with_long_attributes_still_recognized(self) -> None:
+        long_attr = "x" * 240
+        items = [
+            {
+                "item_type": "UserMessageItem",
+                "parts": [{"text": f'<plugin_proactive_task extra="{long_attr}" plugin_id="frbkas.say-something">\n一\n</plugin_proactive_task>'}],
+            },
+            {
+                "item_type": "UserMessageItem",
+                "parts": [{"text": f'<plugin_proactive_task extra="{long_attr}" plugin_id="frbkas.say-something">\n二\n</plugin_proactive_task>'}],
+            },
+        ]
+        result = asyncio.run(self.plugin.keep_latest_proactive(items=items))
+        self.assertIsNotNone(result)
+        kept = result["modified_kwargs"]["items"]
+        self.assertEqual(len(kept), 1)
+        self.assertIn("\n二\n", kept[0]["parts"][0]["text"])
+
+
+class _FakeCtx:
+    def __init__(self) -> None:
+        self.logger = logging.getLogger("test.say_something")
+        self.send = type("Send", (), {"text": AsyncMock(return_value=True), "custom": AsyncMock(return_value=True)})()
+        self.message = type("Message", (), {"get_by_time_in_chat": AsyncMock(return_value=[])})()
+        self.maisaka = type(
+            "Maisaka",
+            (),
+            {"proactive": type("Proactive", (), {"trigger": AsyncMock(return_value={"success": True, "queued": True, "task_id": "t1"})})()},
+        )()
+
+
+class QueueTrimTests(StateTestCase):
+    def test_trim_queue_preserves_slower_sources_and_drops_removed_sources(self) -> None:
+        queue: dict[str, dict] = {
+            "https://www.zhihu.com/question/42": article(
+                "https://www.zhihu.com/question/42", self.now + 500, source="知乎热榜", title="旧知乎",
+            ),
+        }
+        for idx in range(350):
+            url = f"https://www.bilibili.com/video/BV1xx41{idx:05d}"
+            queue[url] = article(url, self.now + idx, source="B站热门", title=f"热播{idx}")
+        for idx in range(5):
+            url = f"https://www.ithome.com/1/035/{idx:03d}.htm"
+            queue[url] = article(url, self.now - 1000 + idx, source="IT之家", title=f"新闻{idx}")
+        self.plugin._state["articles"] = queue
+        self.plugin._trim_queue()
+        trimmed = self.plugin._state["articles"]
+        self.assertEqual(len(trimmed), plugin_module._QUEUE_LIMIT)
+        self.assertNotIn("https://www.zhihu.com/question/42", trimmed)
+        ithome = [row for row in trimmed.values() if row["source"] == "IT之家"]
+        self.assertEqual(len(ithome), 5)
+
+
+class ShareToolTests(StateTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.plugin._ctx = _FakeCtx()
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a", "stream-b"], "enabled": True},
+        })
+        self.url = "https://www.ithome.com/1/035/338.htm"
+        self.code = plugin_module._article_id(self.url)
+        self.plugin._state["articles"] = {self.url: article(self.url, time.time() - 60, title="测试新闻")}
+
+    def test_share_blocks_duplicate_in_same_stream_and_allows_other_stream(self) -> None:
+        self.plugin._recent_reads[("stream-a", self.url)] = time.time()
+        self.plugin._recent_reads[("stream-b", self.url)] = time.time()
+        first = asyncio.run(self.plugin.share_article(item=self.code, comment="看看", stream_id="stream-a"))
+        self.assertTrue(first["success"])
+        self.plugin._recent_reads[("stream-a", self.url)] = time.time()
+        dup = asyncio.run(self.plugin.share_article(item=self.code, comment="再来", stream_id="stream-a"))
+        self.assertFalse(dup["success"])
+        self.assertIn("已经在这个会话分享过", dup["error"])
+        other = asyncio.run(self.plugin.share_article(item=self.code, comment="B群看看", stream_id="stream-b"))
+        self.assertTrue(other["success"])
+
+    def test_share_consumes_recent_read_and_writes_state_once(self) -> None:
+        self.plugin._recent_reads[("stream-a", self.url)] = time.time()
+        writes = 0
+        original_write = self.plugin._write_state
+
+        def counted_write() -> None:
+            nonlocal writes
+            writes += 1
+            original_write()
+
+        self.plugin._write_state = counted_write
+        result = asyncio.run(self.plugin.share_article(item=self.code, stream_id="stream-a"))
+        self.assertTrue(result["success"])
+        self.assertIn("reply", result["note"])
+        self.assertIn("简短表达", result["note"])
+        self.assertEqual(writes, 1)
+        self.assertNotIn(("stream-a", self.url), self.plugin._recent_reads)
+
+    def test_row_for_item_resolves_non_canonical_url(self) -> None:
+        found = self.plugin._row_for_item("http://ithome.com/1/035/338.htm?from=rss")
+        self.assertIsNotNone(found)
+        self.assertEqual(found[1], self.url)
+
+    def test_share_sends_pure_canonical_link_only(self) -> None:
+        ifanr_url = "https://www.ifanr.com/1698533"
+        ifanr_code = plugin_module._article_id(ifanr_url)
+        row = article(ifanr_url, time.time() - 30, source="爱范儿", title="爱范儿原题")
+        row["excerpt"] = "这是一段绝对不该贴进群聊的原文摘要"
+        self.plugin._state["articles"][ifanr_url] = row
+        self.plugin._recent_reads[("stream-a", ifanr_url)] = time.time()
+        result = asyncio.run(self.plugin.share_article(
+            item=ifanr_code, comment="不应发送的 Planner 台词", stream_id="stream-a",
+        ))
+        self.assertTrue(result["success"])
+        sent_text = self.plugin._ctx.send.text.call_args.args[0]
+        self.assertEqual(sent_text, ifanr_url)
+        self.assertNotIn("comment", [p.name for p in self.plugin.share_article.__maibot_tool__["parameters"]]
+                         if hasattr(self.plugin.share_article, "__maibot_tool__") else [])
+
+
+class CommandTests(StateTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake_ctx = _FakeCtx()
+        self.plugin._ctx = self.fake_ctx
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": [], "enabled": True},
+        })
+
+    def test_trial_without_targets_or_when_locked_replies_status(self) -> None:
+        asyncio.run(self.plugin.trial_command(stream_id="stream-a"))
+        no_target_reply = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("选择适用会话", no_target_reply)
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True},
+        })
+
+        async def run_locked() -> None:
+            async with self.plugin._trigger_lock:
+                await self.plugin.trial_command(stream_id="stream-a")
+
+        asyncio.run(run_locked())
+        locked_reply = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("已有一轮资讯任务正在提交", locked_reply)
+
+    def test_sources_command_and_legacy_aliases_send_single_summary(self) -> None:
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True},
+            "feeds": {"sources": ["IT之家", "爱范儿"]},
+        })
+        now = time.time() - 60
+        self.plugin._state["articles"] = {
+            "https://www.ithome.com/1/035/338.htm": article("https://www.ithome.com/1/035/338.htm", now, "IT之家", "IT"),
+            "https://www.ifanr.com/1698533": article("https://www.ifanr.com/1698533", now, "爱范儿", "范"),
+        }
+        pattern = re.compile(self.plugin.sources_command.__maibot_command__["pattern"]
+                             if hasattr(self.plugin.sources_command, "__maibot_command__")
+                             else r"^/资讯来源(?:测试|预览)?\s*$")
+        for text in ("/资讯来源", "/资讯来源测试", "/资讯来源预览"):
+            self.assertIsNotNone(pattern.match(text), text)
+            self.fake_ctx.send.text = AsyncMock(return_value=True)
+            asyncio.run(self.plugin.sources_command(stream_id="stream-a"))
+            self.assertEqual(self.fake_ctx.send.text.call_count, 1)
+            summary = self.fake_ctx.send.text.call_args.args[0]
+            self.assertIn("IT之家", summary)
+            self.assertIn("https://www.ithome.com/1/035/338.htm", summary)
+            self.assertIn("爱范儿", summary)
+            self.assertIn("https://www.ifanr.com/1698533", summary)
+
+    def test_sources_command_allows_immediate_repeat(self) -> None:
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True},
+        })
+        asyncio.run(self.plugin.sources_command(stream_id="stream-a"))
+        first = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("B站热门", first)
+        self.assertNotIn("秒后再来", first)
+        asyncio.run(self.plugin.sources_command(stream_id="stream-a"))
+        second = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("B站热门", second)
+        self.assertNotIn("秒后再来", second)
+
+    def test_trial_command_accepts_spaceless_and_bracketed_sources(self) -> None:
+        pattern = re.compile(r"^/资讯试跑(?:\s*(?P<source>.+?))?\s*$")
+        cases = (
+            ("/资讯试跑", None, ""),
+            ("/资讯试跑 爱范儿", "爱范儿", "爱范儿"),
+            ("/资讯试跑爱范儿", "爱范儿", "爱范儿"),
+            ("/资讯试跑 [爱范儿]", "[爱范儿]", "爱范儿"),
+            ("/资讯试跑 【全站榜】", "【全站榜】", "B站全站榜"),
+            ("/资讯试跑 （ithome）", "（ithome）", "IT之家"),
+            ("/资讯试跑 [ IT之家 ]", "[ IT之家 ]", "IT之家"),
+        )
+        for text, expected_group, expected_source in cases:
+            matched = pattern.match(text)
+            self.assertIsNotNone(matched, text)
+            self.assertEqual(matched.group("source"), expected_group, text)
+            self.assertEqual(plugin_module._match_source_name(matched.group("source") or ""), expected_source, text)
+
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True},
+        })
+        now = time.time() - 60
+        self.plugin._state["articles"] = {
+            "https://www.ifanr.com/1698533": article("https://www.ifanr.com/1698533", now, "爱范儿", "爱范儿热文"),
+        }
+        self.plugin._sync = AsyncMock(return_value=1)
+        asyncio.run(self.plugin.trial_command(stream_id="stream-a", matched_groups={"source": "[ifanr]"}))
+        reply = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("已抓到 1 条「爱范儿」候选", reply)
+
+    def test_trial_with_source_filters_candidates_and_replies_status(self) -> None:
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True},
+        })
+        now = time.time() - 60
+        self.plugin._state["articles"] = {
+            "https://www.ifanr.com/1698533": article("https://www.ifanr.com/1698533", now, "爱范儿", "爱范儿热文"),
+            "https://www.ithome.com/1/035/338.htm": article("https://www.ithome.com/1/035/338.htm", now, "IT之家", "IT新闻"),
+        }
+        self.plugin._sync = AsyncMock(return_value=2)
+        asyncio.run(self.plugin.trial_command(stream_id="stream-a", matched_groups={"source": "IT之家"}))
+        trigger_call = self.fake_ctx.maisaka.proactive.trigger.call_args
+        trigger_intent = trigger_call.args[1]
+        self.assertEqual(trigger_call.kwargs["priority"], "normal")
+        self.assertIn("IT新闻", trigger_intent)
+        self.assertNotIn("爱范儿热文", trigger_intent)
+        self.assertIn("不要调用 wait 跳过", trigger_intent)
+        self.assertIn("先用它的编号调用 say_something_read_article 读正文", trigger_intent)
+        self.assertIn("调用 reply", trigger_intent)
+        self.assertNotIn("没什么想说就调用无参数的 wait 静默结束", trigger_intent)
+        reply = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("已抓到 1 条「IT之家」候选", reply)
+
+    def test_trial_appends_custom_intent_only_when_non_default(self) -> None:
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True, "intent": "说话加点猫娘语气"},
+        })
+        now = time.time() - 60
+        self.plugin._state["articles"] = {
+            "https://www.ithome.com/1/035/338.htm": article("https://www.ithome.com/1/035/338.htm", now, "IT之家", "IT新闻"),
+        }
+        self.plugin._sync = AsyncMock(return_value=1)
+        asyncio.run(self.plugin.trial_command(stream_id="stream-a"))
+        trigger_intent = self.fake_ctx.maisaka.proactive.trigger.call_args.args[1]
+        self.assertIn("说话加点猫娘语气", trigger_intent)
+        self.assertNotIn("没什么想说就调用无参数的 wait 静默结束", trigger_intent)
+
+    def test_trial_unknown_or_disabled_source_replies_error(self) -> None:
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True},
+            "feeds": {"sources": ["爱范儿"]},
+        })
+        asyncio.run(self.plugin.trial_command(stream_id="stream-a", matched_groups={"source": "未知站"}))
+        unknown_reply = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("不认识来源", unknown_reply)
+        asyncio.run(self.plugin.trial_command(stream_id="stream-a", matched_groups={"source": "IT之家"}))
+        reply = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("当前未启用", reply)
+
+    def test_format_exc_handles_empty_timeout_message(self) -> None:
+        self.assertEqual(plugin_module._format_exc(TimeoutError()), "TimeoutError")
+        self.assertEqual(plugin_module._format_exc(ValueError("bad")), "ValueError: bad")
+
+
+class ScheduleAlignmentTests(StateTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake_ctx = _FakeCtx()
+        self.plugin._ctx = self.fake_ctx
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {
+                "allowed_streams": ["stream-a"],
+                "enabled": True,
+                "idle_hours": 2.0,
+                "quiet_start": "00:00",
+                "quiet_end": "00:00",
+            },
+        })
+
+    def test_next_run_at_resets_attempts_after_human_inbound(self) -> None:
+        last_trigger = self.now - 3600
+        inbound = self.now - 600
+        self.plugin._state["chats"]["stream-a"] = {
+            "last_trigger": last_trigger,
+            "attempts": 5,
+            "pending_at": 0.0,
+        }
+        self.plugin._last_inbound["stream-a"] = inbound
+        moment = self.plugin.next_run_at("stream-a", self.now)
+        self.assertAlmostEqual(moment, inbound + 7200, places=2)
+
+    def test_check_idle_target_persists_settle_changes_on_early_return(self) -> None:
+        last_trigger = self.now - 300
+        human_reply = self.now - 60
+        self.plugin._state["chats"]["stream-a"] = {
+            "last_trigger": last_trigger,
+            "attempts": 4,
+            "pending_at": last_trigger,
+        }
+        self.fake_ctx.message.get_by_time_in_chat = AsyncMock(
+            return_value=[{"timestamp": human_reply}],
+        )
+        triggered = asyncio.run(
+            self.plugin._check_idle_target("stream-a", self.now, self.plugin.config.chat),
+        )
+        self.assertFalse(triggered)
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["chats"]["stream-a"]["attempts"], 0)
+        self.assertEqual(saved["chats"]["stream-a"]["pending_at"], 0.0)
 
 
 if __name__ == "__main__":

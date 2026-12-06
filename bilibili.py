@@ -1,10 +1,11 @@
-"""B 站热门：公开 popular 接口取候选，正文用简介、标签和弹幕拼起来。
+"""B 站热门与全站榜：公开接口取候选，正文用简介、标签和弹幕拼起来。
 
 不用任何账号 Cookie。弹幕接口返回 raw deflate，解压后是 XML。
 """
 from __future__ import annotations
 
 import html
+import json
 import re
 import time
 import zlib
@@ -13,13 +14,18 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .feeds import Article, fetch
+from .feeds import Article, _BODY_LIMIT, read_bounded
 
 HOT = "B站热门"
+RANK = "B站全站榜"
+SOURCES: tuple[str, ...] = (HOT, RANK)
 _BODY_CHARS = 4000
+_MAX_ITEMS = 20
 _HOSTS = frozenset({"www.bilibili.com", "bilibili.com", "m.bilibili.com"})
 _PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10})(?:/.*)?")
 _POPULAR = "https://api.bilibili.com/x/web-interface/popular?ps=20&pn=1"
+_RANK = "https://api.bilibili.com/x/web-interface/ranking/v2?rid=0&type=all"
+_ENDPOINTS = {HOT: _POPULAR, RANK: _RANK}
 _VIEW = "https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
 _TAGS = "https://api.bilibili.com/x/tag/archive/tags?bvid={bvid}"
 _DANMAKU = "https://comment.bilibili.com/{cid}.xml"
@@ -41,7 +47,7 @@ async def _buvid_cookie(client: aiohttp.ClientSession, *, force: bool = False) -
     if _buvid is not None and not force and time.monotonic() - _buvid[0] < 6 * 3600:
         return _buvid[1]
     try:
-        async with client.get(_HOME, headers=_HEADERS) as response:
+        async with client.get(_HOME, headers=_HEADERS, allow_redirects=False) as response:
             names = []
             for raw in response.headers.getall("Set-Cookie", []):
                 name = raw.split(";", 1)[0].strip()
@@ -77,7 +83,7 @@ def _excerpt(item: dict[str, Any]) -> str:
     return (f"{text}｜{desc}" if text and desc else text or desc)[:700]
 
 
-async def _json(client: aiohttp.ClientSession, url: str) -> dict[str, Any]:
+async def _json(client: aiohttp.ClientSession, url: str) -> Any:
     cookie = await _buvid_cookie(client)
     for attempt in range(2):
         headers = {**_HEADERS, **({"Cookie": cookie} if cookie else {})}
@@ -87,21 +93,26 @@ async def _json(client: aiohttp.ClientSession, url: str) -> dict[str, Any]:
                 continue
             if response.status != 200:
                 raise ValueError(f"HTTP {response.status}")
-            payload = await response.json(content_type=None)
+            raw = await read_bounded(response)
+            payload = json.loads(raw.decode("utf-8"))
             break
     else:  # pragma: no cover - 两次都 412
         raise ValueError("B 站接口持续返回 412")
     if not isinstance(payload, dict) or payload.get("code") != 0:
         code = payload.get("code") if isinstance(payload, dict) else "?"
         raise ValueError(f"B 站接口 code={code}")
-    data = payload.get("data")
-    return data if isinstance(data, dict) else {}
+    return payload.get("data")
 
 
-async def fetch_hot(client: aiohttp.ClientSession, now: float) -> list[Article]:
-    data = await _json(client, _POPULAR)
+async def fetch(client: aiohttp.ClientSession, source: str, now: float) -> list[Article]:
+    endpoint = _ENDPOINTS.get(source)
+    if endpoint is None:
+        raise ValueError(f"未知 B 站来源: {source}")
+    data = await _json(client, endpoint)
+    if not isinstance(data, dict):
+        data = {}
     rows = []
-    for item in data.get("list") or []:
+    for item in (data.get("list") or [])[:_MAX_ITEMS]:
         if not isinstance(item, dict):
             continue
         bvid = str(item.get("bvid") or "").strip()
@@ -109,11 +120,15 @@ async def fetch_hot(client: aiohttp.ClientSession, now: float) -> list[Article]:
         title = " ".join(str(item.get("title") or "").split())[:160]
         if not url or not title:
             continue
-        # 热门榜没有稳定时间戳，统一按抓取时间入队，48 小时窗口按抓取时间滚动。
-        rows.append(Article(HOT, title, url, now, _excerpt(item)))
+        # 热门榜与全站榜没有稳定时间戳，按榜序递减记录抓取时间，48 小时窗口按首次入队滚动。
+        rows.append(Article(source, title, url, now - len(rows) * 0.001, _excerpt(item)))
     if not rows:
-        raise ValueError("B 站热门没有可识别条目")
+        raise ValueError(f"{source}没有可识别条目")
     return rows
+
+
+async def fetch_hot(client: aiohttp.ClientSession, now: float) -> list[Article]:
+    return await fetch(client, HOT, now)
 
 
 def _strip(markup: str) -> str:
@@ -125,9 +140,9 @@ async def _danmaku(client: aiohttp.ClientSession, cid: int) -> list[str]:
     async with client.get(url, headers=_HEADERS, allow_redirects=False) as response:
         if response.status != 200:
             return []
-        raw = await response.read()
+        raw = await read_bounded(response)
     try:
-        text = zlib.decompress(raw, -15).decode("utf-8", errors="replace")
+        text = zlib.decompressobj(-15).decompress(raw, _BODY_LIMIT).decode("utf-8", errors="replace")
     except zlib.error:
         text = raw.decode("utf-8", errors="replace")
     lines = [html.unescape(match).strip() for match in _DANMAKU_ITEM.findall(text)]
@@ -140,16 +155,24 @@ async def read(client: aiohttp.ClientSession, canonical: str, row: dict[str, Any
         view = await _json(client, _VIEW.format(bvid=bvid))
     except (ValueError, TimeoutError, aiohttp.ClientError):
         view = {}
+    if not isinstance(view, dict):
+        view = {}
     desc = _strip(str(view.get("desc") or ""))
     cid = view.get("cid")
     tags: list[str] = []
     try:
-        payload = await _json(client, _TAGS.format(bvid=bvid))
-        tags = [str(tag.get("tag_name") or "") for tag in payload.get("tags") or []
+        raw_tags = await _json(client, _TAGS.format(bvid=bvid))
+        tag_items = raw_tags if isinstance(raw_tags, list) else (
+            raw_tags.get("tags") if isinstance(raw_tags, dict) else []
+        )
+        tags = [str(tag.get("tag_name") or "") for tag in (tag_items or [])
                 if isinstance(tag, dict) and tag.get("tag_name")]
     except (ValueError, TimeoutError, aiohttp.ClientError):
         tags = []
-    danmaku = await _danmaku(client, cid) if isinstance(cid, int) and cid > 0 else []
+    try:
+        danmaku = await _danmaku(client, cid) if isinstance(cid, int) and cid > 0 else []
+    except (ValueError, TimeoutError, aiohttp.ClientError):
+        danmaku = []
     parts = [desc] if desc else []
     if tags:
         parts.append("标签：" + "、".join(tags[:12]))

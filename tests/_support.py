@@ -20,7 +20,11 @@ def load(name: str, filename: str, *, package: bool = False) -> Any:
         raise ImportError(f"无法加载 {filename}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
     return module
 
 

@@ -10,3 +10,5 @@ config.toml
 config_back/
 data/
 *.log
+# 本地交接文档（可能含敏感会话标识）不入库
+HANDOVER.md
