@@ -84,10 +84,12 @@ ZONE = ZoneInfo("Asia/Shanghai")
 _ESCALATION: tuple[float, ...] = (1.0, 1.5, 2.5, 4.0, 6.5, 12.0)
 _JITTER = 0.15
 _DAY = 86400.0
+# 去重窗口 7 天封顶：候选队列本身只活 24–48 小时，多出来的时间专门兜常驻榜单条目。
+_SHARED_TTL = 7 * _DAY
 
-# 状态文件结构版本：2 起 shared 带会话维度、attempts 只统计"真开口过"的轮次；
-# 3 起升级时作废旧版本留下的熔断暂停（请求前摘旧任务已经取代熔断兜底）。
-_STATE_VERSION = 3
+# 状态文件结构版本：2 起 shared 带会话维度、attempts 只统计真正开口的轮次；
+# 3 起升级时作废旧版熔断暂停；4 起 shared 为每个会话分别记录发送时间。
+_STATE_VERSION = 4
 # 所有可选与默认开启的资讯来源：两路 B 站公开榜与两路公开 RSS。
 ALL_SOURCES: tuple[str, ...] = (*bilibili.SOURCES, *FEEDS, *HOT_SOURCES)
 DEFAULT_SOURCES: tuple[str, ...] = ALL_SOURCES
@@ -240,7 +242,7 @@ _BODY_CHARS = 3000
 class PluginConfig(PluginConfigBase):
     __ui_label__ = "麦叠没话找话"
     enabled: bool = Field(default=False, json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.7.6", json_schema_extra=HIDDEN)
+    config_version: str = Field(default="1.7.7", json_schema_extra=HIDDEN)
 
 
 class ChatConfig(PluginConfigBase):
@@ -356,6 +358,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         self._tasks: list[asyncio.Task] = []
         self._last_inbound: dict[str, float] = {}
         self._recent_reads: dict[tuple[str, str], float] = {}
+        self._sending: set[tuple[str, str]] = set()
         self._chat_choices: dict[str, str] = {}
         self._retry_at: dict[str, float] = {}
 
@@ -436,19 +439,14 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         """把旧版本状态搬到新结构：shared 加会话维度，attempts 只统计真正开口的轮次。
 
         旧的 attempts 记的是"入队次数"，升级后如果不归零，老用户会一上来就卡在最高阶梯上。
-        返回是否发生了版本迁移，供调用方决定要不要写回磁盘。
+        shared 不看版本号，每次都归一化：降级回旧版再升回来时，旧代码会把
+        {会话: 时间戳} 重新写成 {at, streams}，只按版本号判断会漏掉这种混合结构。
+        返回是否需要写回磁盘。
         """
         version = int(float(self._state["settings"].get("state_version") or 1))
-        migrated: dict[str, dict] = {}
-        for url, value in (self._state["shared"] or {}).items():
-            if isinstance(value, dict):
-                at = self._shared_at(value.get("at"))
-                streams = [str(item) for item in value.get("streams") or []]
-            else:
-                at, streams = self._shared_at(value), []
-            if at > 0:
-                migrated[str(url)] = {"at": at, "streams": streams}
-        self._state["shared"] = migrated
+        shares = {url: self._share_times(entry) for url, entry in self._state["shared"].items()}
+        normalized = shares != self._state["shared"]
+        self._state["shared"] = shares
         if version < 2:
             for chat in self._state["chats"].values():
                 if isinstance(chat, dict):
@@ -458,7 +456,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         if version < 3:
             self._drop_stale_hold()
         self._state["settings"]["state_version"] = _STATE_VERSION
-        return version < _STATE_VERSION
+        return version < _STATE_VERSION or normalized
 
     def _drop_stale_hold(self) -> None:
         """作废旧版本留下的熔断暂停。
@@ -531,6 +529,7 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             self._get_logger().warning("保存静默状态失败: %s", exc)
 
     def _write_state(self) -> None:
+        self._state["settings"]["state_version"] = _STATE_VERSION
         self._path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._path.with_name(f"{self._path.name}.{time.monotonic_ns()}.tmp")
         try:
@@ -550,39 +549,57 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
         except ValueError:
             return 0.0
 
+    @classmethod
+    def _share_times(cls, entry: Any) -> dict[str, float]:
+        """把任意历史形态的已发记录统一成 {会话: 时间戳}，认不出的值直接丢掉。"""
+        if isinstance(entry, dict):
+            if "at" not in entry and "streams" not in entry:
+                return {
+                    str(chat): float(at) for chat, at in entry.items()
+                    if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0
+                }
+            at = cls._shared_at(entry.get("at"))
+            streams = entry.get("streams") or [""]
+            if not isinstance(streams, (list, tuple)):
+                streams = [streams]
+        else:
+            at, streams = cls._shared_at(entry), [""]
+        return {str(stream): at for stream in streams} if at > 0 else {}
+
+    @staticmethod
+    def _fresh_share_times(times: Any, cutoff: float) -> dict[str, float]:
+        if not isinstance(times, dict):
+            return {}
+        return {
+            str(chat): at for chat, at in times.items()
+            if isinstance(at, (int, float)) and not isinstance(at, bool) and at > cutoff
+        }
+
     def _shared_recent(self, now: float, stream: str = "") -> set[str]:
-        """已发链接按抓取窗口保留，跨零点不会解锁；不同会话各记各的，互不挡。"""
-        cutoff = window_start(now)
+        """同一会话内按实际发送时间去重 7 天。空会话键表示旧版全局记录。"""
+        cutoff = now - _SHARED_TTL
         recent: set[str] = set()
-        for url, entry in (self._state["shared"] or {}).items():
-            if isinstance(entry, dict):
-                at = self._shared_at(entry.get("at"))
-                streams = [str(item) for item in entry.get("streams") or []]
-            else:
-                at, streams = self._shared_at(entry), []
-            if at < cutoff:
-                continue
-            if not stream or not streams or stream in streams:
-                recent.add(url)
+        for url, times in self._state["shared"].items():
+            for chat in self._fresh_share_times(times, cutoff):
+                if not stream or chat in ("", stream):
+                    recent.add(url)
+                    break
         return recent
 
     def _mark_shared(self, url: str, now: float, stream: str = "") -> None:
-        cutoff = window_start(now)
-        keep: dict[str, dict] = {}
-        for key, entry in (self._state["shared"] or {}).items():
-            if isinstance(entry, dict):
-                at = self._shared_at(entry.get("at"))
-                streams = [str(item) for item in entry.get("streams") or []]
+        cutoff = now - _SHARED_TTL
+        shares = self._state["shared"]
+        for key, times in list(shares.items()):
+            recent = self._fresh_share_times(times, cutoff)
+            if recent:
+                shares[key] = recent
             else:
-                at, streams = self._shared_at(entry), []
-            if at >= cutoff:
-                keep[key] = {"at": at, "streams": streams}
-        entry = keep.get(url) or {"at": now, "streams": []}
-        entry["at"] = now
-        if stream and stream not in entry["streams"]:
-            entry["streams"].append(stream)
-        keep[url] = entry
-        self._state["shared"] = keep
+                del shares[key]
+        entry = shares.get(url)
+        if not isinstance(entry, dict):
+            entry = {}
+            shares[url] = entry
+        entry[stream] = now
         self._save()
 
     def _enabled_sources(self) -> tuple[str, ...]:
@@ -919,18 +936,25 @@ class IdleReaderPlugin(ReaderPanelMixin, MaiBotPlugin):
             return {"success": False, "error": "这条已过期，请换一条。"}
         if canonical in self._shared_recent(now, stream_id):
             return {"success": False, "error": "这条最近已经在这个会话分享过了，请换一条。"}
-        if now - self._recent_reads.get((stream_id, canonical), 0.0) > _READ_TTL:
+        share_key = (stream_id, canonical)
+        if share_key in self._sending:
+            return {"success": False, "error": "这条正在发往当前会话，请勿重复分享。"}
+        if now - self._recent_reads.get(share_key, 0.0) > _READ_TTL:
             return {"success": False,
                     "error": "这篇还没读过正文。先调用 say_something_read_article 读同一编号，读完再决定要不要分享。"}
-        sent = await self.ctx.send.text(canonical, stream_id)
+        self._sending.add(share_key)
+        try:
+            sent = await self.ctx.send.text(canonical, stream_id)
+        finally:
+            self._sending.discard(share_key)
         if sent is not True:
             self._get_logger().warning("资讯发送未成功 %s: %s", canonical, sent)
             return {"success": False, "error": "没有发出去，可以改用 reply 简短说一句。"}
         self._get_logger().info("已分享资讯链接 %s: %s", source, canonical)
-        self._recent_reads.pop((stream_id, canonical), None)
+        self._recent_reads.pop(share_key, None)
         stats = self._state["stats"]
         stats["shared"] = int(stats.get("shared") or 0) + 1
-        self._mark_shared(canonical, now, stream_id)
+        self._mark_shared(canonical, time.time(), stream_id)
         return {
             "success": True,
             "outcome": "sent",

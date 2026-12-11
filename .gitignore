@@ -12,3 +12,8 @@ data/
 *.log
 # 本地交接文档（可能含敏感会话标识）不入库
 HANDOVER.md
+# 插件运行日志与工作区记忆不入库
+logs/
+.workbuddy/
+# 测试用 TemporaryDirectory 清理失败时的残留
+tests/tmp*/

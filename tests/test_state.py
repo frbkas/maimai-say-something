@@ -11,7 +11,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from tests import _support
@@ -55,7 +55,7 @@ class SharedTests(StateTestCase):
         self.assertTrue(self.path.exists())
 
     def test_share_survives_midnight(self) -> None:
-        """昨天 23:30 发过的新闻，今天 00:05 还在抓取窗口里，不能再发一次。"""
+        """跨零点时仍按照发送时间去重。"""
         url = "https://www.ithome.com/1/035/338.htm"
         self.plugin._mark_shared(url, at(2026, 12, 2, 23, 30))
         self.assertEqual(self.plugin._shared_recent(at(2026, 12, 3, 0, 5)), {url})
@@ -64,13 +64,14 @@ class SharedTests(StateTestCase):
     def test_outdated_share_is_pruned(self) -> None:
         old = "https://www.ithome.com/1/035/300.htm"
         fresh = "https://www.ithome.com/1/035/339.htm"
-        self.plugin._mark_shared(old, at(2026, 11, 29, 9))
+        self.plugin._mark_shared(old, at(2026, 11, 20, 9))
         self.plugin._mark_shared(fresh, self.now)
         self.assertEqual(list(self.plugin._state["shared"]), [fresh])
 
     def test_legacy_day_string_is_understood(self) -> None:
         url = "https://www.ithome.com/1/035/338.htm"
-        self.plugin._state["shared"] = {url: "2026-12-02"}
+        self.path.write_text(json.dumps({"shared": {url: "2026-12-02"}}), encoding="utf-8")
+        self.plugin._read_state()
         self.assertEqual(self.plugin._shared_recent(self.now), {url})
 
     def test_state_survives_reload(self) -> None:
@@ -348,7 +349,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.7.6")
+        self.assertEqual(model.plugin.config_version, "1.7.7")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -383,9 +384,21 @@ class SharedScopeTests(StateTestCase):
         self.assertIn(url, self.plugin._shared_recent(self.now, "stream-a"))
         self.assertNotIn(url, self.plugin._shared_recent(self.now, "stream-b"))
 
+    def test_new_share_in_another_chat_does_not_extend_first_chats_window(self) -> None:
+        url = "https://www.ithome.com/1/035/338.htm"
+        self.plugin._mark_shared(url, self.now, "stream-a")
+        self.plugin._mark_shared(url, self.now + 36 * 3600, "stream-b")
+        reloaded = plugin_module.IdleReaderPlugin(state_path=self.path)
+        reloaded._read_state()
+        expires = self.now + plugin_module._SHARED_TTL
+        self.assertIn(url, reloaded._shared_recent(expires - 1, "stream-a"))
+        self.assertNotIn(url, reloaded._shared_recent(expires, "stream-a"))
+        self.assertIn(url, reloaded._shared_recent(expires, "stream-b"))
+
     def test_legacy_global_entry_still_blocks_every_chat(self) -> None:
         url = "https://sspai.com/post/1"
-        self.plugin._state["shared"][url] = self.now
+        self.path.write_text(json.dumps({"shared": {url: self.now}}), encoding="utf-8")
+        self.plugin._read_state()
         self.assertIn(url, self.plugin._shared_recent(self.now, "stream-a"))
         self.assertIn(url, self.plugin._shared_recent(self.now, "stream-b"))
 
@@ -563,14 +576,37 @@ class StateUpgradeTests(StateTestCase):
         plugin = plugin_module.IdleReaderPlugin(state_path=self.path)
         plugin._read_state()
         entry = plugin._state["shared"]["https://www.ithome.com/1/035/338.htm"]
-        self.assertEqual(entry["at"], self.now)
-        self.assertEqual(entry["streams"], [])
+        self.assertEqual(entry, {"": self.now})
         self.assertEqual(plugin._state["chats"]["stream-a"]["attempts"], 0)
         self.assertEqual(plugin._state["settings"]["state_version"], plugin_module._STATE_VERSION)
         self.assertIn(("stream-a", "https://sspai.com/post/1"), plugin._recent_reads)
         # 迁移结果要当场落盘，否则下次重载又从旧版本号迁一遍。
         saved = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(saved["settings"]["state_version"], plugin_module._STATE_VERSION)
+
+    def test_legacy_share_shape_under_current_version_is_normalized(self) -> None:
+        """降级回旧版再升回来时，旧代码会把 shared 写回 {at, streams}，版本号却仍是 4。"""
+        url = "https://www.ithome.com/1/035/338.htm"
+        self.path.write_text(json.dumps({
+            "settings": {"state_version": plugin_module._STATE_VERSION},
+            "shared": {url: {"at": self.now, "streams": ["stream-a"]}},
+        }), encoding="utf-8")
+        self.plugin._read_state()
+        self.assertEqual(self.plugin._state["shared"][url], {"stream-a": self.now})
+        self.assertIn(url, self.plugin._shared_recent(self.now, "stream-a"))
+        self.assertNotIn(url, self.plugin._shared_recent(self.now, "stream-b"))
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["shared"][url], {"stream-a": self.now})
+
+    def test_unreadable_share_values_are_dropped_without_crashing(self) -> None:
+        url = "https://www.ithome.com/1/035/338.htm"
+        self.path.write_text(json.dumps({
+            "settings": {"state_version": plugin_module._STATE_VERSION},
+            "shared": {url: {"stream-a": "oops", "stream-b": None}},
+        }), encoding="utf-8")
+        self.plugin._read_state()
+        self.assertEqual(self.plugin._shared_recent(self.now, "stream-a"), set())
+        self.assertEqual(self.plugin._state["shared"][url], {})
 
     def test_stale_hold_is_dropped_on_upgrade(self) -> None:
         legacy = {
@@ -823,6 +859,53 @@ class ShareToolTests(StateTestCase):
         self.assertIn("已经在这个会话分享过", dup["error"])
         other = asyncio.run(self.plugin.share_article(item=self.code, comment="B群看看", stream_id="stream-b"))
         self.assertTrue(other["success"])
+
+    def test_share_blocks_link_reappearing_in_rank_after_36_hours(self) -> None:
+        url = "https://www.bilibili.com/video/BV1xx411c7mD"
+        first_sent = at(2026, 12, 9, 23, 33)
+        now = at(2026, 12, 11, 11, 34)
+        row = article(url, now - 60, source="B站全站榜")
+        old_state = {
+            "settings": {"state_version": 3},
+            "articles": {url: row},
+            "shared": {url: {"at": first_sent, "streams": ["stream-a"]}},
+        }
+        self.path.write_text(json.dumps(old_state), encoding="utf-8")
+        self.plugin._read_state()
+        self.plugin._recent_reads[("stream-a", url)] = now
+        self.assertEqual(self.plugin._candidates(now, "stream-a"), [])
+        self.assertEqual(self.plugin._candidates(now, "stream-b"), [row])
+        with patch.object(plugin_module.time, "time", return_value=now):
+            result = asyncio.run(self.plugin.share_article(item=plugin_module._article_id(url), stream_id="stream-a"))
+        self.assertFalse(result["success"])
+        self.assertIn("已经在这个会话分享过", result["error"])
+        self.plugin._ctx.send.text.assert_not_called()
+
+    def test_concurrent_shares_send_the_link_once(self) -> None:
+        async def exercise() -> None:
+            sending = asyncio.Event()
+            release = asyncio.Event()
+
+            async def send(*args) -> bool:
+                sending.set()
+                await release.wait()
+                return True
+
+            self.plugin._ctx.send.text.side_effect = send
+            self.plugin._recent_reads[("stream-a", self.url)] = time.time()
+            first = asyncio.create_task(self.plugin.share_article(item=self.code, stream_id="stream-a"))
+            await asyncio.wait_for(sending.wait(), timeout=1)
+            try:
+                duplicate = await asyncio.wait_for(
+                    self.plugin.share_article(item=self.code, stream_id="stream-a"), timeout=1,
+                )
+                self.assertFalse(duplicate["success"])
+            finally:
+                release.set()
+                self.assertTrue((await first)["success"])
+            self.plugin._ctx.send.text.assert_awaited_once_with(self.url, "stream-a")
+
+        asyncio.run(exercise())
 
     def test_share_consumes_recent_read_and_writes_state_once(self) -> None:
         self.plugin._recent_reads[("stream-a", self.url)] = time.time()
