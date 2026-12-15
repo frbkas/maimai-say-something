@@ -1,6 +1,7 @@
 """Read the two public feeds and keep a bounded local queue of fresh articles."""
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 from dataclasses import asdict, dataclass
@@ -19,7 +20,16 @@ FEEDS = {
 }
 _ITHOME = "IT之家"
 _ITHOME_RANK_URL = "https://www.ithome.com/block/rank.html"
+_ITHOME_GRADE_URL = "https://dyn.ithome.com/grade/{newsid}"
+_ITHOME_GRADE_TIMEOUT = 3.0
 _ITHOME_MAX_ITEMS = 20
+_GRADE_SCORE = re.compile(r"文章价值\s*<span[^>]*>\s*([0-9]+(?:\.[0-9]+)?)\s*</span>\s*分")
+_GRADE_RATERS = re.compile(r"([0-9]+)\s*人打分")
+_GRADE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Referer": "https://www.ithome.com/",
+}
 # B 站不走 RSS，单列一个来源名，抓取和正文由 bilibili.py 负责。
 BILIBILI = "B站热门"
 ZONE = ZoneInfo("Asia/Shanghai")
@@ -245,6 +255,44 @@ def parse_ithome_rank(data: bytes) -> list[tuple[str, str]]:
         seen.add(url)
         rows.append((title, url))
     return rows
+
+
+def ithome_newsid(url: str) -> str:
+    """从 IT之家文章链接推出评分接口需要的 newsid，例如 /1/041/764.htm → 1041764。"""
+    canonical = article_url(_ITHOME, url)
+    if not canonical:
+        return ""
+    digits = re.sub(r"\D", "", urlsplit(canonical).path)
+    return str(int(digits)) if digits else ""
+
+
+def parse_ithome_grade(text: str) -> str:
+    """解析 IT之家“文章价值”评分脚本片段，返回可直接拼进正文的一行。"""
+    if not isinstance(text, str) or not text:
+        return ""
+    score = _GRADE_SCORE.search(text)
+    if not score:
+        return ""
+    raters = _GRADE_RATERS.search(text)
+    count = f"（{raters.group(1)} 人打分）" if raters else ""
+    return f"文章价值：{score.group(1)} 分{count}"
+
+
+async def ithome_grade(client: aiohttp.ClientSession, url: str) -> str:
+    """读 IT之家文章正文时附带评分；接口失败、超时或老文章无数据都返回空串。"""
+    newsid = ithome_newsid(url)
+    if not newsid:
+        return ""
+    try:
+        async with asyncio.timeout(_ITHOME_GRADE_TIMEOUT):
+            async with client.get(_ITHOME_GRADE_URL.format(newsid=newsid),
+                                  headers=_GRADE_HEADERS, allow_redirects=False) as response:
+                if response.status != 200:
+                    return ""
+                raw = await read_bounded(response)
+    except (aiohttp.ClientError, TimeoutError, ValueError):
+        return ""
+    return parse_ithome_grade(raw.decode("utf-8", errors="replace"))
 
 
 def extract_body(source: str, data: bytes) -> str:

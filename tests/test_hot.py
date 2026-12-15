@@ -157,6 +157,181 @@ class BilibiliTests(unittest.TestCase):
         self.assertIn("视频简介", body)
         self.assertIn("标签：科技", body)
 
+    def test_danmaku_filters_dedupes_and_caps_at_60(self) -> None:
+        texts = (["好棒棒"] * 40 + ["？", "666", "!!!", "   ", "  多   空格  "]
+                 + [f"第{idx:02d}条弹幕" for idx in range(70)])
+        xml = "<i>" + "".join(f'<d p="0">{text}</d>' for text in texts) + "</i>"
+
+        def handle(url: str, _kwargs: dict):
+            self.assertEqual(url, "https://comment.bilibili.com/789.xml")
+            return _FakeResponse(200, _raw_deflate(xml))
+
+        lines = asyncio.run(bilibili._danmaku(_FakeSession(handle), 789))
+        self.assertEqual(len(lines), bilibili._DANMAKU_LIMIT)
+        self.assertEqual(lines[:3], ["好棒棒", "多 空格", "第00条弹幕"])
+        self.assertEqual(len(set(lines)), len(lines))
+        self.assertTrue(all(len(line) >= 3 for line in lines))
+
+    def test_danmaku_returns_all_when_fewer_than_limit(self) -> None:
+        xml = '<i><d p="0">好耶好耶</d><d p="0">好耶好耶</d><d p="0">  </d><d p="0">2333</d><d p="0">笑死</d></i>'
+
+        def handle(url: str, _kwargs: dict):
+            return _FakeResponse(200, _raw_deflate(xml))
+
+        lines = asyncio.run(bilibili._danmaku(_FakeSession(handle), 790))
+        self.assertEqual(lines, ["好耶好耶"])
+
+    def test_read_orders_sections_with_comments(self) -> None:
+        def handle(url: str, kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            if "web-interface/view" in url:
+                return _FakeResponse(200, json.dumps({
+                    "code": 0, "data": {"desc": "简介内容", "cid": 321, "aid": 999},
+                }).encode())
+            if "tag/archive/tags" in url:
+                return _FakeResponse(200, json.dumps({
+                    "code": 0, "data": [{"tag_name": "科技"}, {"tag_name": "评测"}],
+                }).encode())
+            if "comment.bilibili.com/321.xml" in url:
+                return _FakeResponse(200, _raw_deflate('<i><d p="0">弹幕内容</d></i>'))
+            if "x/v2/reply/main" in url:
+                self.assertIn("oid=999", url)
+                self.assertIn("mode=3", url)
+                headers = kwargs.get("headers") or {}
+                self.assertIn("Cookie", headers)
+                self.assertIn("buvid3=abc", headers["Cookie"])
+                return _FakeResponse(200, json.dumps({
+                    "code": 0,
+                    "data": {"replies": [
+                        {"like": 10, "content": {"message": "这一条是较低赞的热评"}},
+                        {"like": 100, "content": {"message": "这一条是最高赞的热评"}},
+                    ]},
+                }).encode())
+            raise AssertionError(f"unexpected url: {url}")
+
+        body = asyncio.run(bilibili.read(_FakeSession(handle), "https://www.bilibili.com/video/BV1xx411c7mD", {}))
+        order = ("简介内容", "标签：科技、评测", "热评节选：", "弹幕节选：")
+        positions = [body.index(token) for token in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("这一条是最高赞的热评\n这一条是较低赞的热评", body)
+        self.assertNotIn("赞：", body)
+
+    def test_read_survives_comments_timeout(self) -> None:
+        def handle(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            if "web-interface/view" in url:
+                return _FakeResponse(200, json.dumps({
+                    "code": 0, "data": {"desc": "视频简介", "cid": 456, "aid": 888},
+                }).encode())
+            if "tag/archive/tags" in url:
+                return _FakeResponse(200, json.dumps({"code": 0, "data": [{"tag_name": "科技"}]}).encode())
+            if "comment.bilibili.com/456.xml" in url:
+                return _FakeResponse(200, _raw_deflate('<i><d p="0">弹幕还在</d></i>'))
+            if "x/v2/reply/main" in url:
+                raise TimeoutError("comments timeout")
+            raise AssertionError(f"unexpected url: {url}")
+
+        body = asyncio.run(bilibili.read(_FakeSession(handle), "https://www.bilibili.com/video/BV1xx411c7mD", {}))
+        self.assertIn("视频简介", body)
+        self.assertIn("标签：科技", body)
+        self.assertIn("弹幕节选：弹幕还在", body)
+        self.assertNotIn("热评节选", body)
+
+    def test_read_survives_comments_error(self) -> None:
+        def handle(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            if "web-interface/view" in url:
+                return _FakeResponse(200, json.dumps({
+                    "code": 0, "data": {"desc": "视频简介", "cid": 456, "aid": 888},
+                }).encode())
+            if "tag/archive/tags" in url:
+                return _FakeResponse(200, json.dumps({"code": 0, "data": []}).encode())
+            if "comment.bilibili.com/456.xml" in url:
+                return _FakeResponse(404)
+            if "x/v2/reply/main" in url:
+                return _FakeResponse(200, json.dumps({"code": -403, "message": "bad"}).encode())
+            raise AssertionError(f"unexpected url: {url}")
+
+        body = asyncio.run(bilibili.read(_FakeSession(handle), "https://www.bilibili.com/video/BV1xx411c7mD", {}))
+        self.assertIn("视频简介", body)
+        self.assertNotIn("热评节选", body)
+
+    def test_read_skips_comments_without_aid(self) -> None:
+        requested: list[str] = []
+
+        def handle(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            if "web-interface/view" in url:
+                return _FakeResponse(200, json.dumps({"code": 0, "data": {"desc": "简介", "cid": 123}}).encode())
+            if "tag/archive/tags" in url:
+                return _FakeResponse(200, json.dumps({"code": 0, "data": []}).encode())
+            if "comment.bilibili.com/123.xml" in url:
+                return _FakeResponse(200, _raw_deflate('<i><d p="0">弹幕内容</d></i>'))
+            if "x/v2/reply/main" in url:
+                requested.append(url)
+                return _FakeResponse(200, json.dumps({"code": 0, "data": {"replies": []}}).encode())
+            raise AssertionError(f"unexpected url: {url}")
+
+        body = asyncio.run(bilibili.read(_FakeSession(handle), "https://www.bilibili.com/video/BV1xx411c7mD", {}))
+        self.assertIn("简介", body)
+        self.assertEqual(requested, [])
+
+    def test_comments_sort_filter_clip_and_cap(self) -> None:
+        replies = [
+            {"like": 10, "content": {"message": "低赞但足够长的评论"}},
+            {"like": 300, "content": {"message": "重复文本要保留最高赞"}},
+            {"like": 900, "content": {"message": "重复文本要保留最高赞"}},
+            {"like": 500, "content": {"message": "长" * 100}},
+            {"like": 700, "content": {"message": "这是另一条高赞评论"}},
+            {"like": 999, "content": {"message": "南庭的钥匙"}},
+            {"like": 888, "content": {"message": "[doge][doge]"}},
+            {"like": "999", "content": {"message": "非法点赞字段也按零处理"}},
+        ]
+
+        def handle(url: str, kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            if "x/v2/reply/main" in url:
+                self.assertIn("oid=999", url)
+                self.assertIn("Cookie", kwargs.get("headers") or {})
+                return _FakeResponse(200, json.dumps({"code": 0, "data": {"replies": replies}}).encode())
+            raise AssertionError(f"unexpected url: {url}")
+
+        lines = asyncio.run(bilibili._comments(_FakeSession(handle), 999))
+        self.assertEqual(lines, [
+            "重复文本要保留最高赞",
+            "这是另一条高赞评论",
+            "长" * 80 + "…",
+        ])
+        self.assertEqual(len(lines), bilibili._COMMENT_LIMIT)
+
+    def test_comments_skip_bad_aid_missing_cookie_or_replies(self) -> None:
+        def unexpected(url: str, _kwargs: dict):
+            raise AssertionError(f"unexpected url: {url}")
+
+        self.assertEqual(asyncio.run(bilibili._comments(_FakeSession(unexpected), 0)), [])
+        self.assertEqual(asyncio.run(bilibili._comments(_FakeSession(unexpected), True)), [])
+
+        def no_cookie(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"")
+            raise AssertionError(f"unexpected url: {url}")
+
+        self.assertEqual(asyncio.run(bilibili._comments(_FakeSession(no_cookie), 999)), [])
+
+        def empty_replies(url: str, _kwargs: dict):
+            if url == bilibili._HOME:
+                return _FakeResponse(200, b"", cookies=["buvid3=abc; Path=/"])
+            if "x/v2/reply/main" in url:
+                return _FakeResponse(200, json.dumps({"code": 0, "data": {"replies": None}}).encode())
+            raise AssertionError(f"unexpected url: {url}")
+
+        self.assertEqual(asyncio.run(bilibili._comments(_FakeSession(empty_replies), 999)), [])
+
     def test_fetch_hot_assigns_descending_published(self) -> None:
         def handle(url: str, _kwargs: dict):
             if url == bilibili._HOME:

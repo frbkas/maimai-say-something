@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
@@ -21,6 +22,11 @@ RANK = "B站全站榜"
 SOURCES: tuple[str, ...] = (HOT, RANK)
 _BODY_CHARS = 4000
 _MAX_ITEMS = 20
+_DANMAKU_LIMIT = 60
+_COMMENT_LIMIT = 3
+_COMMENT_CHARS = 80
+_COMMENT_MIN_CHARS = 8
+_COMMENT_TIMEOUT = 4.0
 _HOSTS = frozenset({"www.bilibili.com", "bilibili.com", "m.bilibili.com"})
 _PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10})(?:/.*)?")
 _POPULAR = "https://api.bilibili.com/x/web-interface/popular?ps=20&pn=1"
@@ -29,6 +35,8 @@ _ENDPOINTS = {HOT: _POPULAR, RANK: _RANK}
 _VIEW = "https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
 _TAGS = "https://api.bilibili.com/x/tag/archive/tags?bvid={bvid}"
 _DANMAKU = "https://comment.bilibili.com/{cid}.xml"
+_COMMENTS = ("https://api.bilibili.com/x/v2/reply/main"
+             "?type=1&oid={aid}&mode=3&next=0&ps=20")
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -36,6 +44,9 @@ _HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 _DANMAKU_ITEM = re.compile(r'<d p="[^"]*">(.*?)</d>', re.S)
+_NOISE = re.compile(r"[0-9\W_]+")
+_COMMENT_EMOTICON = re.compile(r"\[[^\[\]]{1,10}\]")
+_COMMENT_TEXT = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
 _HOME = "https://www.bilibili.com/"
 # DummyCookieJar 不保存 Set-Cookie，但 view 接口必须带 buvid3，否则 412；
 # 这里自己缓存一次首页拿到的 buvid3，6 小时内复用。
@@ -135,7 +146,30 @@ def _strip(markup: str) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", markup or "")).split())
 
 
-async def _danmaku(client: aiohttp.ClientSession, cid: int) -> list[str]:
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+async def _quiet(awaitable: Any, default: Any) -> Any:
+    """单个附加接口失败时回退为空，不影响正文其他部分。"""
+    try:
+        return await awaitable
+    except (ValueError, TimeoutError, aiohttp.ClientError):
+        return default
+
+
+async def _tags(client: aiohttp.ClientSession, bvid: str) -> list[str]:
+    raw_tags = await _json(client, _TAGS.format(bvid=bvid))
+    tag_items = raw_tags if isinstance(raw_tags, list) else (
+        raw_tags.get("tags") if isinstance(raw_tags, dict) else []
+    )
+    return [str(tag.get("tag_name") or "") for tag in (tag_items or [])
+            if isinstance(tag, dict) and tag.get("tag_name")]
+
+
+async def _danmaku(client: aiohttp.ClientSession, cid: Any) -> list[str]:
+    if not _positive_int(cid):
+        return []
     url = _DANMAKU.format(cid=cid)
     async with client.get(url, headers=_HEADERS, allow_redirects=False) as response:
         if response.status != 200:
@@ -145,8 +179,68 @@ async def _danmaku(client: aiohttp.ClientSession, cid: int) -> list[str]:
         text = zlib.decompressobj(-15).decompress(raw, _BODY_LIMIT).decode("utf-8", errors="replace")
     except zlib.error:
         text = raw.decode("utf-8", errors="replace")
-    lines = [html.unescape(match).strip() for match in _DANMAKU_ITEM.findall(text)]
-    return [line for line in lines if line]
+    picked: list[str] = []
+    seen: set[str] = set()
+    for match in _DANMAKU_ITEM.findall(text):
+        line = " ".join(html.unescape(match).split())
+        if len(line) < 3 or _NOISE.fullmatch(line) or line in seen:
+            continue
+        seen.add(line)
+        picked.append(line)
+        if len(picked) >= _DANMAKU_LIMIT:
+            break
+    return picked
+
+
+async def _comments(client: aiohttp.ClientSession, aid: Any) -> list[str]:
+    if not _positive_int(aid):
+        return []
+    url = _COMMENTS.format(aid=aid)
+    async with asyncio.timeout(_COMMENT_TIMEOUT):
+        cookie = await _buvid_cookie(client)
+        if not cookie:
+            return []
+        # 必须带 buvid3 才稳定返回热门评论；不带既慢又常超时。带 Cookie 时接口只给 3 条，
+        # 而且顺序不完全是按赞数，所以下面仍要本地按赞重排。
+        headers = {**_HEADERS, "Cookie": cookie}
+        async with client.get(url, headers=headers, allow_redirects=False) as response:
+            if response.status != 200:
+                return []
+            raw = await read_bounded(response)
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        return []
+    data = payload.get("data")
+    replies = data.get("replies") if isinstance(data, dict) else None
+    if not isinstance(replies, list):
+        return []
+    candidates: list[tuple[int, str]] = []
+    for reply in replies:
+        if not isinstance(reply, dict):
+            continue
+        content = reply.get("content")
+        message = " ".join(str(content.get("message") or "").split()) if isinstance(content, dict) else ""
+        if not message:
+            continue
+        effective = "".join(_COMMENT_TEXT.findall(_COMMENT_EMOTICON.sub("", message)))
+        if len(effective) < _COMMENT_MIN_CHARS:
+            continue
+        if len(message) > _COMMENT_CHARS:
+            message = message[:_COMMENT_CHARS].rstrip() + "…"
+        likes = reply.get("like")
+        likes = likes if isinstance(likes, int) and not isinstance(likes, bool) and likes >= 0 else 0
+        candidates.append((likes, message))
+    candidates.sort(key=lambda item: -item[0])
+    picked: list[str] = []
+    seen: set[str] = set()
+    for _likes, message in candidates:
+        if message in seen:
+            continue
+        seen.add(message)
+        picked.append(message)
+        if len(picked) >= _COMMENT_LIMIT:
+            break
+    return picked
 
 
 async def read(client: aiohttp.ClientSession, canonical: str, row: dict[str, Any]) -> str:
@@ -158,26 +252,18 @@ async def read(client: aiohttp.ClientSession, canonical: str, row: dict[str, Any
     if not isinstance(view, dict):
         view = {}
     desc = _strip(str(view.get("desc") or ""))
-    cid = view.get("cid")
-    tags: list[str] = []
-    try:
-        raw_tags = await _json(client, _TAGS.format(bvid=bvid))
-        tag_items = raw_tags if isinstance(raw_tags, list) else (
-            raw_tags.get("tags") if isinstance(raw_tags, dict) else []
-        )
-        tags = [str(tag.get("tag_name") or "") for tag in (tag_items or [])
-                if isinstance(tag, dict) and tag.get("tag_name")]
-    except (ValueError, TimeoutError, aiohttp.ClientError):
-        tags = []
-    try:
-        danmaku = await _danmaku(client, cid) if isinstance(cid, int) and cid > 0 else []
-    except (ValueError, TimeoutError, aiohttp.ClientError):
-        danmaku = []
+    tags, danmaku, comments = await asyncio.gather(
+        _quiet(_tags(client, bvid), []),
+        _quiet(_danmaku(client, view.get("cid")), []),
+        _quiet(_comments(client, view.get("aid")), []),
+    )
     parts = [desc] if desc else []
     if tags:
         parts.append("标签：" + "、".join(tags[:12]))
+    if comments:
+        parts.append("热评节选：\n" + "\n".join(comments))
     if danmaku:
-        parts.append("弹幕节选：" + "｜".join(danmaku[:60]))
+        parts.append("弹幕节选：" + "｜".join(danmaku))
     if not parts:
         title = str(row.get("title") or "")
         excerpt = str(row.get("excerpt") or "")

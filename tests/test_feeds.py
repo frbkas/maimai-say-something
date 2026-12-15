@@ -270,6 +270,83 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(feeds.extract_body("IT之家", html), "第一段\n第二段\n列表一\n列表二")
 
 
+class IthomeGradeTests(unittest.TestCase):
+    URL = "https://www.ithome.com/1/041/764.htm"
+    SCRIPT = (
+        "var gradestr = '<div class=\"newsgrade0\"><div class=\"text\"><span class=\"sd\">"
+        "文章价值 <span class=\"ss\">4.8</span>分</span><span class=\"star\"></span>"
+        "<span class=\"m\">290人打分</span></div></div>';"
+    )
+
+    def test_newsid_from_canonical_url(self) -> None:
+        self.assertEqual(feeds.ithome_newsid(self.URL), "1041764")
+        self.assertEqual(feeds.ithome_newsid("https://www.ithome.com/0/243/261.htm"), "243261")
+        self.assertEqual(feeds.ithome_newsid("https://evil.example/1/041/764.htm"), "")
+        self.assertEqual(feeds.ithome_newsid(""), "")
+
+    def test_parse_grade_score_and_raters(self) -> None:
+        self.assertEqual(feeds.parse_ithome_grade(self.SCRIPT), "文章价值：4.8 分（290 人打分）")
+        self.assertEqual(
+            feeds.parse_ithome_grade('文章价值 <span class="ss">4.5</span>分'),
+            "文章价值：4.5 分",
+        )
+        self.assertEqual(feeds.parse_ithome_grade(""), "")
+        self.assertEqual(feeds.parse_ithome_grade("var gradestr = '';"), "")
+
+    @staticmethod
+    def _session(status: int, body: bytes, fail: BaseException | None = None):
+        class _Resp:
+            def __init__(self) -> None:
+                self.status = status
+
+            async def __aenter__(self):
+                if fail is not None:
+                    raise fail
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            @property
+            def content(self):
+                class _Stream:
+                    async def iter_chunked(self, _size: int):
+                        yield body
+
+                return _Stream()
+
+        class _Session:
+            def __init__(self) -> None:
+                self.urls: list[tuple[str, dict]] = []
+
+            def get(self, url: str, **kwargs):
+                self.urls.append((url, kwargs))
+                return _Resp()
+
+        return _Session()
+
+    def test_grade_request_uses_newsid_without_cookie(self) -> None:
+        session = self._session(200, self.SCRIPT.encode())
+        self.assertEqual(
+            asyncio.run(feeds.ithome_grade(session, self.URL)),
+            "文章价值：4.8 分（290 人打分）",
+        )
+        url, kwargs = session.urls[0]
+        self.assertEqual(url, "https://dyn.ithome.com/grade/1041764")
+        self.assertNotIn("Cookie", kwargs.get("headers") or {})
+
+    def test_grade_failure_and_timeout_return_empty(self) -> None:
+        self.assertEqual(asyncio.run(feeds.ithome_grade(self._session(503, b""), self.URL)), "")
+        self.assertEqual(
+            asyncio.run(feeds.ithome_grade(self._session(200, b"", fail=TimeoutError()), self.URL)),
+            "",
+        )
+        self.assertEqual(
+            asyncio.run(feeds.ithome_grade(self._session(200, b""), "https://www.ifanr.com/1698533")),
+            "",
+        )
+
+
 class QueueTests(unittest.TestCase):
     def setUp(self) -> None:
         self.now = at(2026, 12, 2, 15)

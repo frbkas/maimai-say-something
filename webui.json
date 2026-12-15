@@ -11,11 +11,29 @@
       "mode": "custom",
       "entry": "webui/index.html",
       "queries": {
+        "console": {
+          "api": "reader_console"
+        },
         "report": {
           "api": "reader_news_report"
         },
         "schedule": {
           "api": "reader_schedule"
+        },
+        "trial": {
+          "api": "reader_trial",
+          "parameters": {
+            "stream_id": {
+              "type": "string",
+              "required": false
+            }
+          }
+        },
+        "pause": {
+          "api": "reader_pause"
+        },
+        "resume": {
+          "api": "reader_resume"
         }
       }
     }

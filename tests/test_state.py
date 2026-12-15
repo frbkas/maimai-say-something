@@ -47,7 +47,10 @@ class StateTestCase(unittest.TestCase):
 
 class SharedTests(StateTestCase):
     def test_empty_state_has_all_buckets(self) -> None:
-        self.assertEqual(set(self.plugin._state), {"articles", "chats", "settings", "shared", "reads", "stats"})
+        self.assertEqual(
+            set(self.plugin._state),
+            {"articles", "chats", "settings", "shared", "reads", "stats", "feeds", "shares"},
+        )
 
     def test_mark_and_read_shared(self) -> None:
         self.plugin._mark_shared("https://www.ithome.com/1/035/338.htm", self.now)
@@ -349,7 +352,7 @@ class ConfigMigrationTests(StateTestCase):
 class ConfigModelTests(unittest.TestCase):
     def test_defaults_are_release_ready(self) -> None:
         model = plugin_module.ReaderConfig()
-        self.assertEqual(model.plugin.config_version, "1.7.7")
+        self.assertEqual(model.plugin.config_version, "1.7.11")
         self.assertEqual(model.chat.allowed_streams, [])
         self.assertEqual(model.chat.idle_hours, 2.0)
         self.assertEqual(model.chat.idle_seconds, 7200)
@@ -802,6 +805,142 @@ class PlannerTrimTests(StateTestCase):
         self.assertIn("\n二\n", kept[0]["parts"][0]["text"])
 
 
+class SharedBodyTrimTests(StateTestCase):
+    """已分享文章的正文在回复完成后清成短占位；没分享或还在等 reply 的保留原文。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.11", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True, "idle_hours": 2.0},
+        })
+        self.body = "这是一段很长的文章正文。" * 200
+        self.code = "f0c72c69"
+
+    @staticmethod
+    def _call(call_id: str, name: str, args: dict) -> dict:
+        return {
+            "item_type": "FunctionCallItem",
+            "meta": {"item_id": f"m-{call_id}", "logical_turn_id": "turn-1"},
+            "tool_call": {"call_id": call_id, "func_name": name, "args": args},
+        }
+
+    @staticmethod
+    def _output(call_id: str, name: str, output: str, success: bool = True) -> dict:
+        return {
+            "item_type": "FunctionCallOutputItem",
+            "meta": {"item_id": f"o-{call_id}", "logical_turn_id": "turn-1"},
+            "call_id": call_id,
+            "tool_name": name,
+            "output": output,
+            "success": success,
+        }
+
+    def _read_output(self, title: str = "测试新闻标题") -> str:
+        payload = {"source": "IT之家", "title": title, "body": self.body}
+        return plugin_module._ARTICLE_PREFIX + json.dumps(payload, ensure_ascii=False)
+
+    @staticmethod
+    def _share_output(success: bool = True) -> str:
+        if success:
+            return json.dumps({"success": True, "outcome": "sent", "title": "测试新闻标题"}, ensure_ascii=False)
+        return json.dumps({"success": False, "error": "没发出去"}, ensure_ascii=False)
+
+    def _sequence(self, reply: bool = True, share_success: bool = True) -> list[dict]:
+        items = [
+            self._call("c-read", "say_something_read_article", {"item": self.code}),
+            self._output("c-read", "say_something_read_article", self._read_output()),
+            self._call("c-share", "say_something_share", {"item": self.code}),
+            self._output("c-share", "say_something_share", self._share_output(share_success), success=share_success),
+        ]
+        if reply:
+            items.extend([
+                self._call("c-reply", "reply", {"chat_anlyze": "刚刚分享了测试新闻"}),
+                self._output("c-reply", "reply", '"麦麦"已生成并发送了回复'),
+            ])
+        return items
+
+    def test_shared_body_is_trimmed_once_reply_finished(self) -> None:
+        import asyncio
+        items = self._sequence()
+        result = asyncio.run(self.plugin.trim_shared_reads(items=items, session_id="stream-a"))
+        self.assertIsNotNone(result)
+        self.assertEqual(result["action"], "continue")
+        kept = result["modified_kwargs"]["items"]
+        self.assertEqual(result["modified_kwargs"]["session_id"], "stream-a")
+        self.assertEqual(len(kept), len(items))
+        trimmed = kept[1]
+        self.assertIsNot(trimmed, items[1])
+        self.assertEqual(trimmed["meta"], items[1]["meta"])
+        self.assertEqual(trimmed["call_id"], "c-read")
+        self.assertEqual(trimmed["tool_name"], "say_something_read_article")
+        self.assertTrue(trimmed["success"])
+        self.assertIn("已读并分享：IT之家《测试新闻标题》", trimmed["output"])
+        self.assertNotIn("很长的文章正文", trimmed["output"])
+        self.assertLess(len(trimmed["output"]), 150)
+        # 其他条目（包括分享输出、reply）原样保留。
+        self.assertIs(kept[3], items[3])
+        self.assertIs(kept[4], items[4])
+
+    def test_body_kept_while_waiting_for_reply(self) -> None:
+        import asyncio
+        items = self._sequence(reply=False)
+        self.assertIsNone(asyncio.run(self.plugin.trim_shared_reads(items=items)))
+
+    def test_unshared_read_is_never_trimmed(self) -> None:
+        import asyncio
+        items = [
+            self._call("c-read", "say_something_read_article", {"item": self.code}),
+            self._output("c-read", "say_something_read_article", self._read_output()),
+            self._call("c-reply", "reply", {}),
+            self._output("c-reply", "reply", "回复完成"),
+        ]
+        self.assertIsNone(asyncio.run(self.plugin.trim_shared_reads(items=items)))
+
+    def test_failed_share_does_not_trim_body(self) -> None:
+        import asyncio
+        items = self._sequence(reply=True, share_success=False)
+        self.assertIsNone(asyncio.run(self.plugin.trim_shared_reads(items=items)))
+
+    def test_share_success_can_come_from_output_json(self) -> None:
+        import asyncio
+        items = self._sequence()
+        items[3].pop("success")
+        result = asyncio.run(self.plugin.trim_shared_reads(items=items))
+        self.assertIsNotNone(result)
+        self.assertIn("已读并分享", result["modified_kwargs"]["items"][1]["output"])
+
+    def test_other_article_body_is_kept(self) -> None:
+        import asyncio
+        other = "a1b2c3d4"
+        items = self._sequence()
+        items[3:3] = [
+            self._call("c-read2", "say_something_read_article", {"item": other}),
+            self._output("c-read2", "say_something_read_article", self._read_output("另一篇")),
+        ]
+        result = asyncio.run(self.plugin.trim_shared_reads(items=items))
+        self.assertIsNotNone(result)
+        kept = result["modified_kwargs"]["items"]
+        self.assertIn("已读并分享", kept[1]["output"])
+        self.assertEqual(kept[4]["output"], self._read_output("另一篇"))
+
+    def test_trim_is_idempotent(self) -> None:
+        import asyncio
+        items = self._sequence()
+        first = asyncio.run(self.plugin.trim_shared_reads(items=items))
+        self.assertIsNotNone(first)
+        second = asyncio.run(self.plugin.trim_shared_reads(items=first["modified_kwargs"]["items"]))
+        self.assertIsNone(second)
+
+    def test_disabled_plugin_leaves_items_alone(self) -> None:
+        import asyncio
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.11", "enabled": False},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True, "idle_hours": 2.0},
+        })
+        self.assertIsNone(asyncio.run(self.plugin.trim_shared_reads(items=self._sequence())))
+
+
 class _FakeCtx:
     def __init__(self) -> None:
         self.logger = logging.getLogger("test.say_something")
@@ -947,6 +1086,65 @@ class ShareToolTests(StateTestCase):
                          if hasattr(self.plugin.share_article, "__maibot_tool__") else [])
 
 
+class _PlainHttpClient:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class ReadArticleTests(StateTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.plugin._ctx = _FakeCtx()
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.10", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True},
+        })
+        self.url = "https://www.ithome.com/1/041/764.htm"
+        self.code = plugin_module._article_id(self.url)
+        self.plugin._state["articles"] = {
+            self.url: article(self.url, time.time() - 60, source="IT之家", title="测试新闻"),
+        }
+
+    def _read_with(self, html: bytes, source: str, url: str, grade: str) -> tuple[dict, AsyncMock]:
+        self.plugin._state["articles"][url] = article(url, time.time() - 60, source=source, title="测试新闻")
+        grade_mock = AsyncMock(return_value=grade)
+        with patch.object(plugin_module.IdleReaderPlugin, "_http_client",
+                          staticmethod(lambda timeout=10.0: _PlainHttpClient())), \
+             patch.object(plugin_module, "fetch", AsyncMock(return_value=html)), \
+             patch.object(plugin_module, "ithome_grade", grade_mock):
+            result = asyncio.run(
+                self.plugin.read_article(item=plugin_module._article_id(url), stream_id="stream-a"),
+            )
+        return result, grade_mock
+
+    def test_ithome_read_prepends_value_score(self) -> None:
+        html = '<div id="paragraph"><p>IT正文</p></div>'.encode()
+        result, grade_mock = self._read_with(html, "IT之家", self.url, "文章价值：4.8 分（290 人打分）")
+        self.assertNotIn("error", result)
+        payload = json.loads(result["content"].split("\n", 1)[1])
+        self.assertEqual(payload["body"], "文章价值：4.8 分（290 人打分）\n\nIT正文")
+        grade_mock.assert_awaited_once()
+
+    def test_ithome_read_without_grade_keeps_body(self) -> None:
+        html = '<div id="paragraph"><p>IT正文</p></div>'.encode()
+        result, _ = self._read_with(html, "IT之家", self.url, "")
+        self.assertNotIn("error", result)
+        payload = json.loads(result["content"].split("\n", 1)[1])
+        self.assertEqual(payload["body"], "IT正文")
+
+    def test_ifanr_read_does_not_request_ithome_grade(self) -> None:
+        url = "https://www.ifanr.com/1698533"
+        html = '<article class="c-article-content"><p>范儿正文</p></article>'.encode()
+        result, grade_mock = self._read_with(html, "爱范儿", url, "文章价值：4.8 分")
+        self.assertNotIn("error", result)
+        payload = json.loads(result["content"].split("\n", 1)[1])
+        self.assertEqual(payload["body"], "范儿正文")
+        grade_mock.assert_not_awaited()
+
+
 class CommandTests(StateTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -1067,6 +1265,23 @@ class CommandTests(StateTestCase):
         reply = self.fake_ctx.send.text.call_args_list[-1].args[0]
         self.assertIn("已抓到 1 条「IT之家」候选", reply)
 
+    def test_trial_command_cooldown_blocks_rapid_repeat(self) -> None:
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {"allowed_streams": ["stream-a"], "enabled": True},
+        })
+        now = time.time() - 60
+        url = "https://www.ithome.com/1/035/338.htm"
+        self.plugin._state["articles"] = {url: article(url, now, "IT之家", "IT新闻")}
+        self.plugin._sync = AsyncMock(return_value=1)
+        asyncio.run(self.plugin.trial_command(stream_id="stream-a"))
+        self.assertEqual(self.fake_ctx.maisaka.proactive.trigger.await_count, 1)
+        asyncio.run(self.plugin.trial_command(stream_id="stream-a"))
+        reply = self.fake_ctx.send.text.call_args_list[-1].args[0]
+        self.assertIn("刚提交过一轮试跑", reply)
+        self.assertIn("秒后再试", reply)
+        self.assertEqual(self.fake_ctx.maisaka.proactive.trigger.await_count, 1)
+
     def test_trial_appends_custom_intent_only_when_non_default(self) -> None:
         self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
             "plugin": {"config_version": "1.7.6", "enabled": True},
@@ -1098,6 +1313,228 @@ class CommandTests(StateTestCase):
     def test_format_exc_handles_empty_timeout_message(self) -> None:
         self.assertEqual(plugin_module._format_exc(TimeoutError()), "TimeoutError")
         self.assertEqual(plugin_module._format_exc(ValueError("bad")), "ValueError: bad")
+
+
+class ConsoleTests(StateTestCase):
+    """侧栏控制台：来源失败原因、最近分享结果、试跑与临时暂停。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake_ctx = _FakeCtx()
+        self.plugin._ctx = self.fake_ctx
+        self.plugin._plugin_config_instance = plugin_module.ReaderConfig.model_validate({
+            "plugin": {"config_version": "1.7.6", "enabled": True},
+            "chat": {
+                "allowed_streams": ["stream-a", "stream-b"],
+                "enabled": True,
+                "quiet_start": "00:00",
+                "quiet_end": "00:00",
+            },
+            "feeds": {"sources": ["爱范儿", "IT之家"]},
+        })
+        self.plugin._chat_choices = {"stream-a": "群聊甲", "stream-b": "群聊乙"}
+
+    def share(self, title: str, at: float, followed_at: float = 0.0,
+              stream: str = "stream-a", url_suffix: str = "1") -> dict:
+        return {
+            "source": "爱范儿", "url": f"https://www.ifanr.com/{url_suffix}",
+            "title": title, "stream": stream, "at": at, "followed_at": followed_at,
+        }
+
+    def test_console_payload_lists_feeds_shares_and_outcomes(self) -> None:
+        self.plugin._state["feeds"]["爱范儿"] = {"ok": True, "at": self.now - 60, "error": ""}
+        self.plugin._state["feeds"]["IT之家"] = {"ok": False, "at": self.now - 120, "error": "ValueError: HTTP 503"}
+        self.plugin._state["shares"] = [
+            self.share("旧闻", self.now - 1000, url_suffix="1"),
+            self.share("新闻", self.now - 60, self.now - 30, url_suffix="2"),
+            self.share("新文", self.now - 10, stream="stream-b", url_suffix="3"),
+        ]
+        payload = self.plugin._console_payload(self.now)
+        self.assertTrue(payload["ok"])
+        feeds = {row["source"]: row for row in payload["feeds"]}
+        self.assertEqual(feeds["爱范儿"]["state"], "抓取成功")
+        self.assertEqual(feeds["IT之家"]["state"], "上次抓取失败")
+        self.assertIn("HTTP 503", feeds["IT之家"]["error"])
+        self.assertEqual([row["title"] for row in payload["shares"]], ["新文", "新闻", "旧闻"])
+        self.assertEqual([row["outcome"] for row in payload["shares"]], ["waiting", "replied", "silent"])
+        self.assertEqual(payload["shares"][0]["stream_label"], "群聊乙")
+        self.assertEqual(payload["shares"][1]["stream_label"], "群聊甲")
+        self.assertEqual([row["label"] for row in payload["streams"]], ["群聊甲", "群聊乙"])
+        self.assertFalse(payload["paused"])
+
+    def test_console_limits_recent_shares_to_five_and_history_to_limit(self) -> None:
+        for idx in range(8):
+            self.plugin._state["shares"].append(self.share(f"T{idx}", self.now - idx, url_suffix=str(idx)))
+        payload = self.plugin._console_payload(self.now)
+        self.assertEqual([row["title"] for row in payload["shares"]], ["T7", "T6", "T5", "T4", "T3"])
+
+        for idx in range(plugin_module._SHARE_HISTORY_LIMIT + 5):
+            self.plugin._record_share(
+                "爱范儿", f"https://www.ifanr.com/x{idx}", f"X{idx}", "stream-a", self.now,
+            )
+        self.assertEqual(len(self.plugin._state["shares"]), plugin_module._SHARE_HISTORY_LIMIT)
+        self.assertEqual(self.plugin._state["shares"][-1]["title"], "X34")
+
+    def test_share_article_records_history_and_inbound_marks_follow(self) -> None:
+        now = time.time()
+        url = "https://www.ifanr.com/1698533"
+        code = plugin_module._article_id(url)
+        self.plugin._state["articles"] = {url: article(url, now - 60, title="测试分享")}
+        self.plugin._recent_reads[("stream-a", url)] = now
+        result = asyncio.run(self.plugin.share_article(item=code, stream_id="stream-a"))
+        self.assertTrue(result["success"])
+        record = self.plugin._state["shares"][-1]
+        self.assertEqual(record["url"], url)
+        self.assertEqual(record["title"], "测试分享")
+        self.assertEqual(record["stream"], "stream-a")
+        self.assertEqual(record["followed_at"], 0.0)
+
+        # 另一个会话的人说话不算这条的接话。
+        asyncio.run(self.plugin.track_inbound({"session_id": "stream-b"}))
+        self.assertEqual(record["followed_at"], 0.0)
+        # 目标会话有人说话后记上接话时间，再说话不重复覆盖。
+        asyncio.run(self.plugin.track_inbound({"session_id": "stream-a"}))
+        followed_at = record["followed_at"]
+        self.assertGreater(followed_at, 0.0)
+        asyncio.run(self.plugin.track_inbound({"session_id": "stream-a"}))
+        self.assertEqual(record["followed_at"], followed_at)
+
+    def test_share_follow_ignores_messages_outside_window(self) -> None:
+        old = self.share("超时", self.now - 601)
+        self.plugin._state["shares"] = [old]
+        self.assertFalse(self.plugin._mark_share_followed("stream-a", self.now))
+        self.assertEqual(old["followed_at"], 0.0)
+
+        fresh = self.share("新鲜", self.now - 60)
+        self.plugin._state["shares"] = [fresh]
+        self.assertTrue(self.plugin._mark_share_followed("stream-a", self.now))
+        self.assertEqual(fresh["followed_at"], self.now)
+        self.assertFalse(self.plugin._mark_share_followed("stream-a", self.now + 5))
+
+    def test_pause_persists_and_blocks_automatic_rounds(self) -> None:
+        self.plugin._pause_for(now=self.now, seconds=3600)
+        self.assertEqual(self.plugin._paused_until(), self.now + 3600)
+        self.assertEqual(self.plugin.next_run_at("stream-a", self.now + 60), self.now + 3600)
+        self.assertIn("已暂停主动发言", self.plugin.next_run_text(self.now))
+
+        reloaded = plugin_module.IdleReaderPlugin(state_path=self.path)
+        reloaded._read_state()
+        self.assertEqual(reloaded._paused_until(), self.now + 3600)
+
+        self.plugin._check_idle_target = AsyncMock(return_value=True)
+        triggered = asyncio.run(self.plugin._check_idle_locked(self.now + 60))
+        self.assertFalse(triggered)
+        self.plugin._check_idle_target.assert_not_awaited()
+
+    def test_pause_and_resume_commands(self) -> None:
+        self.assertIsNotNone(re.match(r"^/资讯暂停\s*$", "/资讯暂停 "))
+        self.assertIsNotNone(re.match(r"^/资讯继续\s*$", "/资讯继续 "))
+
+        asyncio.run(self.plugin.pause_command(stream_id="stream-a"))
+        reply = self.fake_ctx.send.text.call_args.args[0]
+        self.assertIn("已暂停主动发言 1 小时", reply)
+        self.assertGreater(self.plugin._paused_until(), time.time())
+
+        self.fake_ctx.send.text = AsyncMock(return_value=True)
+        asyncio.run(self.plugin.pause_command(stream_id="stream-zzz"))
+        blocked = self.fake_ctx.send.text.call_args.args[0]
+        self.assertIn("只在设置选中的会话可用", blocked)
+
+        asyncio.run(self.plugin.resume_command(stream_id="stream-a"))
+        self.assertNotIn("paused_until", self.plugin._state["settings"])
+        resumed = self.fake_ctx.send.text.call_args.args[0]
+        self.assertIn("已恢复主动发言", resumed)
+
+        self.fake_ctx.send.text = AsyncMock(return_value=True)
+        asyncio.run(self.plugin.resume_command(stream_id="stream-a"))
+        idle = self.fake_ctx.send.text.call_args.args[0]
+        self.assertIn("没有暂停中的主动发言", idle)
+
+    def test_panel_console_pause_and_resume_apis(self) -> None:
+        payload = asyncio.run(self.plugin.panel_console())
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["paused"])
+        self.assertEqual(len(payload["streams"]), 2)
+
+        paused = asyncio.run(self.plugin.panel_pause())
+        self.assertTrue(paused["ok"])
+        self.assertIn("已暂停主动发言 1 小时", paused["message"])
+        self.assertTrue(paused["console"]["paused"])
+        self.assertIn("已暂停主动发言", paused["console"]["schedule"])
+
+        resumed = asyncio.run(self.plugin.panel_resume())
+        self.assertTrue(resumed["ok"])
+        self.assertIn("已恢复主动发言", resumed["message"])
+        self.assertFalse(resumed["console"]["paused"])
+
+        again = asyncio.run(self.plugin.panel_resume())
+        self.assertIn("没有暂停中的主动发言", again["message"])
+
+    def test_panel_trial_validates_stream_and_enqueues(self) -> None:
+        bad = asyncio.run(self.plugin.panel_trial("stream-other"))
+        self.assertFalse(bad["ok"])
+        self.assertIn("不在适用会话", bad["message"])
+
+        now = time.time() - 60
+        url = "https://www.ifanr.com/1698533"
+        self.plugin._state["articles"] = {url: article(url, now, title="面板试跑新闻")}
+        self.plugin._sync = AsyncMock(return_value=1)
+        result = asyncio.run(self.plugin.panel_trial("stream-a"))
+        self.assertTrue(result["ok"])
+        self.assertIn("已抓到 1 条候选", result["message"])
+        self.assertIn("console", result)
+        trigger = self.fake_ctx.maisaka.proactive.trigger.call_args
+        self.assertEqual(trigger.args[0], "stream-a")
+        self.assertEqual(trigger.kwargs["priority"], "normal")
+        self.assertIn("面板试跑新闻", trigger.args[1])
+        self.plugin._sync.assert_not_awaited()
+
+    def test_panel_trial_cooldown_blocks_rapid_repeat(self) -> None:
+        now = time.time() - 60
+        url = "https://www.ifanr.com/1698533"
+        self.plugin._state["articles"] = {url: article(url, now, title="面板试跑新闻")}
+        self.plugin._sync = AsyncMock(return_value=1)
+        first = asyncio.run(self.plugin.panel_trial("stream-a"))
+        self.assertTrue(first["ok"])
+        second = asyncio.run(self.plugin.panel_trial("stream-a"))
+        self.assertFalse(second["ok"])
+        self.assertIn("刚提交过一轮试跑", second["message"])
+        self.assertIn("秒后再试", second["message"])
+        self.assertEqual(self.fake_ctx.maisaka.proactive.trigger.await_count, 1)
+        # 冷却结束后允许再次试跑。
+        self.plugin._trial_ready_at = 0.0
+        third = asyncio.run(self.plugin.panel_trial("stream-a"))
+        self.assertTrue(third["ok"])
+        self.assertEqual(self.fake_ctx.maisaka.proactive.trigger.await_count, 2)
+
+    def test_panel_trial_refreshes_with_short_timeout_only_when_pool_empty(self) -> None:
+        self.plugin._sync = AsyncMock(return_value=0)
+        result = asyncio.run(self.plugin.panel_trial("stream-a"))
+        self.assertFalse(result["ok"])
+        self.assertIn("没有可用的新资讯", result["message"])
+        self.fake_ctx.maisaka.proactive.trigger.assert_not_awaited()
+        self.plugin._sync.assert_awaited_once_with(timeout=4.0)
+
+    def test_panel_trial_sync_timeout_still_returns_quickly(self) -> None:
+        async def timing_out(timeout=None):
+            raise TimeoutError
+
+        self.plugin._sync = timing_out
+        result = asyncio.run(self.plugin.panel_trial("stream-a"))
+        self.assertFalse(result["ok"])
+        self.assertIn("没有可用的新资讯", result["message"])
+        self.fake_ctx.maisaka.proactive.trigger.assert_not_awaited()
+
+    def test_poll_feeds_records_failure_reason(self) -> None:
+        self.plugin._fetch_source = AsyncMock(side_effect=ValueError("HTTP 502"))
+        asyncio.run(self.plugin._poll_feeds(None))
+        info = self.plugin._state["feeds"]["爱范儿"]
+        self.assertIs(info["ok"], False)
+        self.assertIn("HTTP 502", info["error"])
+        payload = self.plugin._console_payload(self.now)
+        it = next(row for row in payload["feeds"] if row["source"] == "爱范儿")
+        self.assertEqual(it["state"], "上次抓取失败")
+        self.assertIn("HTTP 502", it["error"])
 
 
 class ScheduleAlignmentTests(StateTestCase):

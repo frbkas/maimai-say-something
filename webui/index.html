@@ -1,59 +1,537 @@
 <!-- MaiBot supplies the surrounding iframe document and window.maibot bridge. -->
 <style>
   [hidden] { display: none !important; }
-  .reader { width: min(100%, 46rem); margin-inline: auto; padding: clamp(.75rem, 3vw, 1.75rem); box-sizing: border-box; }
-  .reader p { margin: .5rem 0; line-height: 1.55; }
-  .reader .controls { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
-  .reader button { min-height: 2.5rem; }
-  .reader textarea { display: block; box-sizing: border-box; width: 100%; min-height: 12rem; margin-top: .75rem; resize: vertical; line-height: 1.6; }
-  .reader .schedule { margin-top: .75rem; padding: .75rem 1rem; border-radius: .5rem; background: rgba(127, 127, 127, .12); line-height: 1.6; white-space: pre-line; }
+  .reader {
+    --rd-accent: #3b82f6;
+    --rd-ok: #22c55e;
+    --rd-warn: #eab308;
+    --rd-err: #ef4444;
+    --rd-surface: color-mix(in srgb, currentColor 5%, transparent);
+    --rd-surface-2: color-mix(in srgb, currentColor 9%, transparent);
+    --rd-border: color-mix(in srgb, currentColor 14%, transparent);
+    --rd-border-strong: color-mix(in srgb, currentColor 24%, transparent);
+    --rd-muted: color-mix(in srgb, currentColor 62%, transparent);
+    --rd-radius: 12px;
+
+    width: min(100%, 54rem);
+    max-width: 100%;
+    margin-inline: auto;
+    padding: clamp(.75rem, 2.5vw, 1.35rem);
+    box-sizing: border-box;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .reader *, .reader *::before, .reader *::after { box-sizing: border-box; }
+  .reader h1, .reader h2, .reader p { margin: 0; }
+  .reader h1 { font-size: 1.08rem; font-weight: 650; letter-spacing: -.01em; }
+  .reader h2 { font-size: .92rem; font-weight: 650; margin-bottom: .55rem; }
+  .reader .muted { color: var(--rd-muted); }
+  .reader .stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: .85rem; min-width: 0; }
+  .reader .stack > * { min-width: 0; }
+  .reader .card {
+    padding: clamp(.8rem, 2vw, 1rem);
+    border: 1px solid var(--rd-border);
+    border-radius: var(--rd-radius);
+    background: var(--rd-surface);
+    min-width: 0;
+  }
+  .reader .head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: .65rem;
+    flex-wrap: wrap;
+  }
+  .reader .title-group { display: grid; gap: .15rem; min-width: 0; }
+  .reader .pills { display: flex; flex-wrap: wrap; gap: .35rem; }
+  .reader .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: .32rem;
+    max-width: 100%;
+    padding: .18rem .58rem;
+    border-radius: 999px;
+    border: 1px solid var(--rd-border);
+    background: var(--rd-surface-2);
+    font-size: .78rem;
+    white-space: nowrap;
+  }
+  .reader .pill-ok {
+    color: var(--rd-ok);
+    border-color: color-mix(in srgb, var(--rd-ok) 36%, transparent);
+    background: color-mix(in srgb, var(--rd-ok) 12%, transparent);
+  }
+  .reader .pill-off {
+    color: var(--rd-warn);
+    border-color: color-mix(in srgb, var(--rd-warn) 38%, transparent);
+    background: color-mix(in srgb, var(--rd-warn) 12%, transparent);
+  }
+  .reader .pill-pause {
+    color: var(--rd-accent);
+    border-color: color-mix(in srgb, var(--rd-accent) 38%, transparent);
+    background: color-mix(in srgb, var(--rd-accent) 12%, transparent);
+  }
+  .reader .schedule {
+    margin-top: .75rem;
+    padding: .7rem .85rem;
+    border-radius: 8px;
+    background: var(--rd-surface-2);
+    line-height: 1.65;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+  }
+  .reader .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem;
+    margin-top: .75rem;
+  }
+  .reader .btn, .reader select, .reader textarea {
+    font: inherit;
+    color: inherit;
+  }
+  .reader .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.25rem;
+    padding: .35rem .78rem;
+    border-radius: 8px;
+    border: 1px solid var(--rd-border);
+    background: var(--rd-surface-2);
+    font-size: .86rem;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background .15s ease, border-color .15s ease, opacity .15s ease;
+  }
+  .reader .btn:hover:not(:disabled) {
+    background: color-mix(in srgb, currentColor 13%, transparent);
+    border-color: var(--rd-border-strong);
+  }
+  .reader .btn:disabled { opacity: .48; cursor: not-allowed; }
+  .reader .btn-primary {
+    border-color: color-mix(in srgb, var(--rd-accent) 48%, transparent);
+    background: color-mix(in srgb, var(--rd-accent) 18%, transparent);
+  }
+  .reader .trial-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+  .reader select {
+    min-height: 2.25rem;
+    max-width: 15rem;
+    padding: .25rem .5rem;
+    border-radius: 8px;
+    border: 1px solid var(--rd-border);
+    background: var(--rd-surface-2);
+  }
+  .reader select option {
+    background: #ffffff;
+    color: #1f2329;
+  }
+  html.dark .reader select option {
+    background: #2a2d35;
+    color: #e8eaed;
+  }
+  html.dark .reader select option:checked {
+    background: #1d4ed8;
+    color: #ffffff;
+  }
+  .reader .status-line { margin-top: .55rem; min-height: 1.2em; overflow-wrap: anywhere; }
+  .reader .status-line[data-tone="ok"] { color: var(--rd-ok); }
+  .reader .status-line[data-tone="err"] { color: var(--rd-err); }
+  .reader .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+    gap: .85rem;
+    align-items: stretch;
+  }
+  .reader .grid > .card {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .reader .grid > .card > .list,
+  .reader .grid > .card > .shares { flex: 1 1 auto; align-content: start; }
+  .reader .grid > .card > .list:has(> .empty:only-child),
+  .reader .grid > .card > .shares:has(> .empty:only-child) {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    min-height: 5rem;
+  }
+  .reader .list, .reader .shares {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: .5rem;
+  }
+  .reader .row {
+    display: grid;
+    gap: .2rem;
+    padding: .55rem .65rem;
+    border-radius: 8px;
+    border: 1px solid var(--rd-border);
+    background: var(--rd-surface-2);
+    min-width: 0;
+  }
+  .reader .row-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .45rem;
+    flex-wrap: wrap;
+  }
+  .reader .name { font-weight: 600; overflow-wrap: anywhere; }
+  .reader .meta { font-size: .78rem; color: var(--rd-muted); overflow-wrap: anywhere; }
+  .reader .state {
+    display: inline-flex;
+    align-items: center;
+    gap: .3rem;
+    padding: .08rem .45rem;
+    border-radius: 999px;
+    border: 1px solid var(--rd-border);
+    font-size: .74rem;
+    white-space: nowrap;
+  }
+  .reader .state::before {
+    content: "";
+    width: .42rem;
+    height: .42rem;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: .85;
+  }
+  .reader .state-ok {
+    color: var(--rd-ok);
+    border-color: color-mix(in srgb, var(--rd-ok) 35%, transparent);
+    background: color-mix(in srgb, var(--rd-ok) 10%, transparent);
+  }
+  .reader .state-fail {
+    color: var(--rd-err);
+    border-color: color-mix(in srgb, var(--rd-err) 38%, transparent);
+    background: color-mix(in srgb, var(--rd-err) 11%, transparent);
+  }
+  .reader .state-wait { color: var(--rd-muted); }
+  .reader .share-title {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+    color: inherit;
+    text-decoration: none;
+  }
+  .reader a.share-title:hover { text-decoration: underline; }
+  .reader .share-url { font-size: .76rem; color: var(--rd-muted); overflow-wrap: anywhere; }
+  .reader .error-line { color: var(--rd-err); font-size: .78rem; overflow-wrap: anywhere; }
+  .reader .empty { padding: .55rem .2rem; color: var(--rd-muted); font-size: .84rem; }
+  .reader textarea {
+    display: block;
+    width: 100%;
+    min-height: 12rem;
+    margin-top: .6rem;
+    padding: .6rem .7rem;
+    border: 1px solid var(--rd-border);
+    border-radius: 8px;
+    background: var(--rd-surface-2);
+    resize: vertical;
+    line-height: 1.6;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: .82rem;
+  }
+  .reader .foot { font-size: .78rem; color: var(--rd-muted); overflow-wrap: anywhere; }
+  @media (max-width: 480px) {
+    .reader .btn { flex: 1 1 auto; }
+    .reader select { max-width: 100%; flex: 1 1 100%; }
+  }
 </style>
 <main lang="zh-CN" class="reader">
-  <section aria-label="麦叠没话找话" class="maibot-card">
-    <p>在「插件 → 麦叠没话找话 → 设置 → 主动发言」多选适用会话、调静默时长和免打扰时段。</p>
-    <p><code>/资讯</code> 看全部候选，<code>/资讯试跑</code>（可加来源，如 <code>/资讯试跑 B站</code>）实跑一轮，<code>/资讯来源</code> 看各源状态和样例。</p>
-    <div id="schedule-box" class="schedule" role="status" aria-live="polite">正在读取下一次主动发言时间…</div>
-    <div class="controls">
-      <button type="button" id="refresh-schedule" class="maibot-button">刷新发言时间</button>
-      <button type="button" id="view-report" class="maibot-button">查看全部资讯</button>
-      <button type="button" id="select-report" class="maibot-button" hidden>复制全文</button>
+  <div class="stack">
+    <section class="card" aria-label="运行状态">
+      <div class="head">
+        <div class="title-group">
+          <h1>麦叠没话找话</h1>
+          <p class="muted">冷场救星控制台 · 看节奏、看来源、看最近分享有没有人接</p>
+        </div>
+        <div class="pills" aria-label="当前状态">
+          <span id="pill-plugin" class="pill">读取中…</span>
+          <span id="pill-chat" class="pill">读取中…</span>
+          <span id="pill-pause" class="pill pill-pause" hidden>临时暂停中</span>
+        </div>
+      </div>
+      <div id="schedule-box" class="schedule" role="status" aria-live="polite">正在读取运行状态…</div>
+      <div class="controls">
+        <button type="button" id="refresh-console" class="btn">刷新状态</button>
+        <span class="trial-group">
+          <select id="trial-stream" aria-label="试跑会话" hidden></select>
+          <button type="button" id="trial-now" class="btn btn-primary">立即试跑</button>
+        </span>
+        <button type="button" id="pause-now" class="btn">暂停 1 小时</button>
+        <button type="button" id="resume-now" class="btn btn-primary" hidden>恢复发言</button>
+      </div>
+      <p id="action-status" class="status-line muted" role="status" aria-live="polite"></p>
+    </section>
+
+    <div class="grid">
+      <section class="card" aria-label="来源抓取状态">
+        <h2>来源抓取</h2>
+        <ul id="feed-list" class="list"><li class="empty">正在读取来源状态…</li></ul>
+      </section>
+      <section class="card" aria-label="最近分享">
+        <h2>最近分享</h2>
+        <ol id="share-list" class="shares"><li class="empty">正在读取最近分享…</li></ol>
+      </section>
     </div>
-    <p id="report-status" class="maibot-muted" role="status"></p>
-    <textarea id="report-text" class="maibot-input" aria-label="全部资讯" rows="12" readonly hidden></textarea>
-  </section>
+
+    <section class="card" aria-label="全部候选资讯">
+      <h2>全部候选</h2>
+      <p class="muted">查看插件当前抓到的候选清单；这里的按钮只读取，不会往群里发消息。</p>
+      <div class="controls">
+        <button type="button" id="view-report" class="btn">查看全部资讯</button>
+        <button type="button" id="select-report" class="btn" hidden>复制全文</button>
+      </div>
+      <p id="report-status" class="status-line muted" role="status" aria-live="polite"></p>
+      <textarea id="report-text" aria-label="全部资讯" rows="12" readonly hidden></textarea>
+    </section>
+
+    <p class="foot">配置在 MaiBot「插件 → 麦叠没话找话 → 设置」。群内也可发 <code>/资讯试跑</code>、<code>/资讯暂停</code>、<code>/资讯继续</code>；暂停只挡自动开口，手动试跑不受影响。</p>
+  </div>
 </main>
 <script>
   document.body.classList.add("maibot-page");
   const bridge = window.maibot;
-  const refreshSchedule = document.getElementById("refresh-schedule");
   const scheduleBox = document.getElementById("schedule-box");
+  const pillPlugin = document.getElementById("pill-plugin");
+  const pillChat = document.getElementById("pill-chat");
+  const pillPause = document.getElementById("pill-pause");
+  const refreshBtn = document.getElementById("refresh-console");
+  const trialSelect = document.getElementById("trial-stream");
+  const trialBtn = document.getElementById("trial-now");
+  const pauseBtn = document.getElementById("pause-now");
+  const resumeBtn = document.getElementById("resume-now");
+  const actionStatus = document.getElementById("action-status");
+  const feedList = document.getElementById("feed-list");
+  const shareList = document.getElementById("share-list");
   const viewReport = document.getElementById("view-report");
   const selectReport = document.getElementById("select-report");
   const reportStatus = document.getElementById("report-status");
   const reportText = document.getElementById("report-text");
 
-  let scheduleLoading = false;
-  async function loadSchedule() {
-    if (scheduleLoading) return;
-    scheduleLoading = true;
-    refreshSchedule.disabled = true;
-    try {
-      const result = await bridge.query("schedule");
-      scheduleBox.textContent = result.text;
-    } catch {
-      scheduleBox.textContent = "读取下一次发言时间失败，请稍后重试。";
-    } finally {
-      scheduleLoading = false;
-      refreshSchedule.disabled = false;
+  let consoleData = null;
+  let consoleLoading = false;
+  let busy = false;
+  // 与后端试跑冷却保持一致：提交成功后 10 秒内按钮保持禁用，防止连点重复入队。
+  const TRIAL_COOLDOWN_MS = 10000;
+  let trialCoolingUntil = 0;
+  let trialCooldownTimer = 0;
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function setActionStatus(text, tone) {
+    actionStatus.textContent = text || "";
+    if (tone) actionStatus.dataset.tone = tone;
+    else delete actionStatus.dataset.tone;
+  }
+
+  function updateButtons() {
+    const enabled = !!(consoleData && consoleData.plugin_enabled);
+    const hasStreams = !!(consoleData && Array.isArray(consoleData.streams) && consoleData.streams.length);
+    const paused = !!(consoleData && consoleData.paused);
+    refreshBtn.disabled = consoleLoading || busy;
+    trialBtn.disabled = busy || consoleLoading || !enabled || !hasStreams || Date.now() < trialCoolingUntil;
+    pauseBtn.disabled = busy || consoleLoading || !enabled || paused;
+    resumeBtn.disabled = busy || consoleLoading || !enabled || !paused;
+    pauseBtn.hidden = paused;
+    resumeBtn.hidden = !paused;
+    trialSelect.disabled = busy || consoleLoading || !hasStreams;
+  }
+
+  function renderPills(data) {
+    pillPlugin.textContent = data.plugin_enabled ? "插件已启用" : "插件未启用";
+    pillPlugin.className = "pill " + (data.plugin_enabled ? "pill-ok" : "pill-off");
+    pillChat.textContent = data.chat_enabled ? "主动发言开启" : "主动发言关闭";
+    pillChat.className = "pill " + (data.chat_enabled ? "pill-ok" : "pill-off");
+    pillPause.hidden = !data.paused;
+  }
+
+  function renderStreams(data) {
+    const streams = Array.isArray(data.streams) ? data.streams : [];
+    const previous = trialSelect.value;
+    trialSelect.replaceChildren();
+    for (const stream of streams) {
+      const option = el("option", "", stream.label || stream.id);
+      option.value = stream.id;
+      trialSelect.appendChild(option);
+    }
+    if (previous && streams.some((stream) => stream.id === previous)) {
+      trialSelect.value = previous;
+    }
+    trialSelect.hidden = streams.length <= 1;
+  }
+
+  function renderFeeds(data) {
+    const feeds = Array.isArray(data.feeds) ? data.feeds : [];
+    feedList.replaceChildren();
+    if (!feeds.length) {
+      feedList.appendChild(el("li", "empty", "还没有启用来源，去设置里勾选几个吧。"));
+      return;
+    }
+    for (const feed of feeds) {
+      const row = el("li", "row");
+      const head = el("div", "row-head");
+      head.appendChild(el("span", "name", feed.source || "未知来源"));
+      const state = el("span", "state", feed.state || "等待抓取");
+      if (feed.state === "抓取成功") state.classList.add("state-ok");
+      else if (feed.state === "上次抓取失败") state.classList.add("state-fail");
+      else state.classList.add("state-wait");
+      head.appendChild(state);
+      row.appendChild(head);
+      if (feed.at_text) {
+        row.appendChild(el("span", "meta", (feed.state === "上次抓取失败" ? "失败于 " : "上次抓取 ") + feed.at_text));
+      }
+      if (feed.state === "上次抓取失败" && feed.error) {
+        row.appendChild(el("span", "error-line", feed.error));
+      }
+      feedList.appendChild(row);
     }
   }
+
+  function renderShares(data) {
+    const shares = Array.isArray(data.shares) ? data.shares : [];
+    shareList.replaceChildren();
+    if (!shares.length) {
+      shareList.appendChild(el("li", "empty", "还没有分享记录；试跑一次或等它自动开口后会出现在这里。"));
+      return;
+    }
+    for (const share of shares) {
+      const row = el("li", "row");
+      const head = el("div", "row-head");
+      const label = { replied: "有人接话", waiting: "等待接话", silent: "暂无人接话" }[share.outcome] || "未知";
+      const state = el("span", "state", label);
+      if (share.outcome === "replied") state.classList.add("state-ok");
+      else if (share.outcome === "silent") state.classList.add("state-fail");
+      else state.classList.add("state-wait");
+      state.title = "发出后 10 分钟内该会话有没有人说话";
+      head.appendChild(el("span", "meta", [share.at_text, share.source, share.stream_label].filter(Boolean).join(" · ")));
+      head.appendChild(state);
+      row.appendChild(head);
+      const url = typeof share.url === "string" ? share.url : "";
+      const titleText = share.title || url || "未记录标题";
+      if (/^https?:\/\//i.test(url)) {
+        const link = el("a", "share-title", titleText);
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noreferrer noopener";
+        row.appendChild(link);
+        row.appendChild(el("span", "share-url", url));
+      } else {
+        row.appendChild(el("span", "share-title", titleText));
+      }
+      shareList.appendChild(row);
+    }
+  }
+
+  function renderConsole(data) {
+    consoleData = data;
+    renderPills(data);
+    scheduleBox.textContent = data.schedule || "暂无调度信息";
+    renderStreams(data);
+    renderFeeds(data);
+    renderShares(data);
+    updateButtons();
+  }
+
+  async function loadConsole(options) {
+    const silent = !!(options && options.silent);
+    if (consoleLoading) return;
+    consoleLoading = true;
+    updateButtons();
+    try {
+      const data = await bridge.query("console");
+      if (!data || !data.ok) throw new Error("bad response");
+      renderConsole(data);
+    } catch {
+      if (!silent) {
+        scheduleBox.textContent = "读取控制台失败，请稍后重试或查看插件日志。";
+        setActionStatus("读取控制台失败。", "err");
+      }
+    } finally {
+      consoleLoading = false;
+      updateButtons();
+    }
+  }
+
+  async function runAction(queryName, params, pendingText) {
+    if (busy) return;
+    busy = true;
+    updateButtons();
+    setActionStatus(pendingText, "muted");
+    try {
+      const result = params ? await bridge.query(queryName, params) : await bridge.query(queryName);
+      if (result && result.console) renderConsole(result.console);
+      const ok = !!(result && result.ok);
+      setActionStatus((result && result.message) || (ok ? "已完成。" : "操作失败。"), ok ? "ok" : "err");
+      if (ok && queryName === "trial") {
+        trialCoolingUntil = Date.now() + TRIAL_COOLDOWN_MS;
+        updateButtons();
+        clearTimeout(trialCooldownTimer);
+        trialCooldownTimer = setTimeout(() => {
+          trialCoolingUntil = 0;
+          updateButtons();
+        }, TRIAL_COOLDOWN_MS);
+        for (const delay of [3000, 8000, 16000]) {
+          setTimeout(() => loadConsole({ silent: true }), delay);
+        }
+      }
+    } catch (error) {
+      const detail = error && typeof error.message === "string" ? error.message.trim().slice(0, 160) : "";
+      if (/超时|timeout|504/i.test(detail)) {
+        setActionStatus("请求超时了，后台可能仍在执行；稍等几秒看状态或点刷新。", "err");
+      } else {
+        setActionStatus(detail || "操作请求失败，请稍后重试。", "err");
+      }
+    } finally {
+      busy = false;
+      updateButtons();
+    }
+  }
+
+  refreshBtn.addEventListener("click", () => {
+    setActionStatus("", "");
+    loadConsole();
+  });
+
+  trialBtn.addEventListener("click", () => {
+    if (!consoleData || !consoleData.plugin_enabled) {
+      setActionStatus("请先在插件设置中启用「启用插件」。", "err");
+      return;
+    }
+    if (!Array.isArray(consoleData.streams) || !consoleData.streams.length) {
+      setActionStatus("请先在插件设置中勾选适用会话。", "err");
+      return;
+    }
+    const streamId = trialSelect.value || consoleData.streams[0].id;
+    runAction("trial", { stream_id: streamId }, "正在抓取并让麦麦挑一条…");
+  });
+
+  pauseBtn.addEventListener("click", () => {
+    runAction("pause", null, "正在暂停主动发言…");
+  });
+
+  resumeBtn.addEventListener("click", () => {
+    runAction("resume", null, "正在恢复主动发言…");
+  });
 
   viewReport.addEventListener("click", async () => {
     viewReport.disabled = true;
     reportStatus.textContent = "正在读取资讯…";
     try {
       const result = await bridge.query("report");
-      reportText.value = result.text;
+      reportText.value = (result && result.text) || "";
       reportText.hidden = false;
       selectReport.hidden = false;
       viewReport.textContent = "刷新资讯";
@@ -80,27 +558,30 @@
     reportStatus.textContent = "全文已选中，按 Ctrl+C 或 ⌘C 复制。";
   });
 
-  refreshSchedule.addEventListener("click", loadSchedule);
-
-  // 时间会随着静默/免打扰推移，页面开着就别让它停在旧值上。
-  let scheduleTimer = 0;
+  // 状态会随着静默/免打扰/暂停推移，页面开着就别让它停在旧值上。
+  let refreshTimer = 0;
   function startAutoRefresh() {
-    clearInterval(scheduleTimer);
-    scheduleTimer = setInterval(() => {
-      if (!document.hidden) loadSchedule();
+    clearInterval(refreshTimer);
+    refreshTimer = setInterval(() => {
+      if (!document.hidden && !busy) loadConsole({ silent: true });
     }, 30000);
   }
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadSchedule();
+    if (!document.hidden) loadConsole({ silent: true });
   });
 
   if (!bridge) {
-    reportStatus.textContent = "请从麦麦管理面板打开此页。";
     scheduleBox.textContent = "请从麦麦管理面板打开此页。";
-    refreshSchedule.disabled = true;
+    setActionStatus("未检测到 MaiBot 页面桥接。", "err");
+    refreshBtn.disabled = true;
+    trialBtn.disabled = true;
+    pauseBtn.disabled = true;
+    resumeBtn.disabled = true;
     viewReport.disabled = true;
+    pillPlugin.textContent = "未连接";
+    pillChat.textContent = "未连接";
   } else {
-    loadSchedule();
+    loadConsole();
     startAutoRefresh();
   }
 </script>

@@ -90,3 +90,36 @@ class ReaderPanelMixin:
     @API("reader_schedule", description="查看下一次主动发言时间")
     async def panel_schedule(self) -> dict[str, str]:
         return {"text": self.next_run_text(time.time())}
+
+    @API("reader_console", description="查看运行状态、来源抓取与最近分享结果")
+    async def panel_console(self) -> dict[str, Any]:
+        return self._console_payload(time.time())
+
+    @API("reader_trial", description="立即抓取并真实试跑一轮")
+    async def panel_trial(self, stream_id: str = "") -> dict[str, Any]:
+        result = await self._panel_trial(stream_id)
+        return {**result, "console": self._console_payload(time.time())}
+
+    @API("reader_pause", description="临时暂停主动发言 1 小时")
+    async def panel_pause(self) -> dict[str, Any]:
+        now = time.time()
+        if not self.config.plugin.enabled:
+            return {"ok": False, "message": "插件未启用，无需暂停。",
+                    "console": self._console_payload(now)}
+        until = self._pause_for(now=now)
+        return {
+            "ok": True,
+            "message": f"已暂停主动发言 1 小时，到 {self._moment_text(until, now)} 自动恢复。",
+            "console": self._console_payload(now),
+        }
+
+    @API("reader_resume", description="恢复被临时暂停的主动发言")
+    async def panel_resume(self) -> dict[str, Any]:
+        now = time.time()
+        was_paused = self._paused_until() > now
+        self._resume_now()
+        return {
+            "ok": True,
+            "message": "已恢复主动发言。" if was_paused else "当前没有暂停中的主动发言。",
+            "console": self._console_payload(now),
+        }
